@@ -1,0 +1,47 @@
+# Visual Studio
+.vs/
+*.user
+*.suo
+*.VC.db
+*.VC.VC.opendb
+*.opendb
+*.sln.docstates
+
+# Build output
+bin/
+obj/
+out/
+Debug/
+Release/
+x64/
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.obj
+*.tlog
+*.lastbuildstate
+*.idb
+
+# NuGet and package output
+packages/
+*.nupkg
+.nuget/
+
+# Test and diagnostic output
+*.log
+TestResults/
+coverage/
+*.dmp
+
+# OS files
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Packaging / release artifacts (uploaded to GitHub Releases, not the repo)
+packaging/build/
+*.msix
+*.pfx
+*.cer
+release/
