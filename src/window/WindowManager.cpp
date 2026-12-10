@@ -34,6 +34,12 @@ namespace
     constexpr ULONGLONG kIconTransitionMs = 130;
     constexpr ULONGLONG kHoverTransitionMs = 80;
     constexpr ULONGLONG kWaveformFrameMs = 33;
+    // Mini OSD timings: fade in fast so a volume key feels immediate, hold
+    // briefly after the last change, then crossfade back to the clock.
+    constexpr ULONGLONG kIdleOsdFadeInMs = 90;
+    constexpr ULONGLONG kIdleOsdHoldMs = 1300;
+    constexpr ULONGLONG kIdleOsdFadeOutMs = 160;
+    constexpr ULONGLONG kIdleOsdFrameMs = 16;
     constexpr UINT kTrayExitCommand = 1;
     constexpr UINT kPreviewIdleCommand = 2;
     constexpr UINT kPreviewCompactCommand = 3;
@@ -1051,18 +1057,8 @@ namespace aether::window
         }
 
         case kQuickSettingsMessage:
-        {
-            // A radio changed (possibly outside the island). Re-read the
-            // authoritative states asynchronously; the completion posts
-            // again only if something actually changed.
-            quickSettings_.RequestRefresh();
-            if (mode_ == core::IslandMode::IdlePanel && !UpdateIsland())
-            {
-                utils::Logger::Instance().Error(
-                    L"Failed to refresh the idle panel after a quick-settings change.");
-            }
+            HandleQuickSettingsChange(wParam);
             return 0;
-        }
 
         case kMediaUpdatedMessage:
             HandleMediaUpdate();
@@ -1105,6 +1101,12 @@ namespace aether::window
         {
             return false;
         }
+
+        // Brightness has no change event. Poll it on the brightness worker
+        // only while the idle pill can actually show the OSD; everywhere
+        // else the worker stays parked.
+        quickSettings_.SetBrightnessMonitoring(
+            mode_ == core::IslandMode::Idle && !modeTransitionActive_);
 
         MONITORINFO monitorInfo{};
         monitorInfo.cbSize = sizeof(monitorInfo);
@@ -1313,6 +1315,10 @@ namespace aether::window
         transitionFrom_ = CurrentLayout(now);
         transitionTo_ = rendering::ComputeIslandLayout(target);
         mode_ = target;
+        if (target != core::IslandMode::Idle)
+        {
+            ResetIdleOsd();
+        }
         if (target != core::IslandMode::Expanded)
         {
             hoveredControl_ = core::IslandControl::None;
@@ -1358,6 +1364,32 @@ namespace aether::window
         core::IslandAnimationParams params;
         params.hoverAmount = hoverAmount_;
         params.idlePhaseSeconds = static_cast<float>(now) / 1000.0f;
+
+        if (idleOsdKind_ != core::IdleOsdKind::None)
+        {
+            const ULONGLONG sinceShown = now - idleOsdShownAt_;
+            const ULONGLONG sinceChange = now - idleOsdLastChange_;
+            float alpha = 1.0f;
+            if (sinceShown < kIdleOsdFadeInMs)
+            {
+                alpha = EaseOutCubic(
+                    static_cast<float>(sinceShown) /
+                    static_cast<float>(kIdleOsdFadeInMs));
+            }
+            else if (sinceChange >= kIdleOsdHoldMs)
+            {
+                const ULONGLONG fadeElapsed = sinceChange - kIdleOsdHoldMs;
+                alpha = 1.0f - EaseOutCubic(std::min(
+                    1.0f,
+                    static_cast<float>(fadeElapsed) /
+                        static_cast<float>(kIdleOsdFadeOutMs)));
+            }
+
+            params.idleOsdKind = idleOsdKind_;
+            params.idleOsdAlpha = std::clamp(alpha, 0.0f, 1.0f);
+            params.idleOsdValue = idleOsdValue_;
+            params.idleOsdPercent = idleOsdPercent_;
+        }
         params.callMode = isCallSession_;
         params.callMuted = callMicMuted_;
         params.callDeafened = callDeafened_;
@@ -1419,16 +1451,28 @@ namespace aether::window
 
         if (WaveformAnimationNeeded())
         {
-            const media::AudioLevels levels = audioLevels_.Snapshot();
-            if (levels.valid)
+            // In a call the equalizer follows our own microphone instead of
+            // the speakers, so it reacts when we speak — exactly like the
+            // in-call voice indicator in Discord. Muted/deafened stays flat
+            // rather than pretending there is input.
+            const bool microphoneWaveform = isCallSession_;
+            const bool silentCall = microphoneWaveform && callMicMuted_;
+            if (!silentCall)
             {
-                params.waveformReal = true;
-                params.waveformLevels = levels.values;
-            }
-            else
-            {
-                params.waveformAnimated = true;
-                params.waveformPhaseSeconds = static_cast<float>(now) / 1000.0f;
+                const media::AudioLevels levels = microphoneWaveform
+                    ? audioLevels_.MicrophoneSnapshot()
+                    : audioLevels_.Snapshot();
+                if (levels.valid)
+                {
+                    params.waveformReal = true;
+                    params.waveformLevels = levels.values;
+                }
+                else if (!microphoneWaveform)
+                {
+                    params.waveformAnimated = true;
+                    params.waveformPhaseSeconds =
+                        static_cast<float>(now) / 1000.0f;
+                }
             }
         }
 
@@ -1437,10 +1481,14 @@ namespace aether::window
 
     bool WindowManager::WaveformAnimationNeeded() const
     {
+        // A muted call has no microphone input to animate; skip the frame
+        // pump until the user unmutes (state changes still render once).
+        const bool mutedCallWaveform = isCallSession_ && callMicMuted_;
         return ((hasMediaSession_ && media_.isPlaying) || syntheticCall_) &&
             (mode_ == core::IslandMode::Compact ||
                 mode_ == core::IslandMode::Expanded) &&
-            !modeTransitionActive_;
+            !modeTransitionActive_ &&
+            !mutedCallWaveform;
     }
 
     bool WindowManager::IdleAnimationNeeded() const
@@ -1458,6 +1506,7 @@ namespace aether::window
             iconTransitionActive_ ||
             WaveformAnimationNeeded() ||
             IdleAnimationNeeded() ||
+            idleOsdKind_ != core::IdleOsdKind::None ||
             std::abs(hoverAmount_ - hoverTarget) > 0.001f;
     }
 
@@ -1560,6 +1609,37 @@ namespace aether::window
             {
                 needsRender = true;
                 lastIdleRender_ = now;
+            }
+        }
+
+        if (idleOsdKind_ != core::IdleOsdKind::None)
+        {
+            const ULONGLONG sinceChange = now - idleOsdLastChange_;
+            if (sinceChange >= kIdleOsdHoldMs + kIdleOsdFadeOutMs)
+            {
+                // Fully faded out: the clock is back, stop animating.
+                ResetIdleOsd();
+                needsRender = true;
+                lastOsdRender_ = 0;
+            }
+            else
+            {
+                // Time-based smoothing so the bar glides between discrete
+                // system steps regardless of the tick rate.
+                const float blend = std::min(
+                    1.0f,
+                    static_cast<float>(elapsed) / 70.0f);
+                idleOsdValue_ += (idleOsdTarget_ - idleOsdValue_) * blend;
+                if (std::abs(idleOsdTarget_ - idleOsdValue_) < 0.002f)
+                {
+                    idleOsdValue_ = idleOsdTarget_;
+                }
+
+                if (now - lastOsdRender_ >= kIdleOsdFrameMs)
+                {
+                    needsRender = true;
+                    lastOsdRender_ = now;
+                }
             }
         }
 
@@ -1905,6 +1985,144 @@ namespace aether::window
         UpdateCallStateTimer();
     }
 
+    void WindowManager::HandleQuickSettingsChange(WPARAM reason)
+    {
+        const auto notify =
+            static_cast<system::QuickSettingsNotify>(reason);
+
+        // Radios are the only settings that need a full (asynchronous)
+        // re-enumeration; volume and brightness are updated synchronously
+        // from the event/worker so the OSD appears without extra latency.
+        if (notify == system::QuickSettingsNotify::Radio)
+        {
+            quickSettings_.RequestRefresh();
+        }
+        else
+        {
+            quickSettings_.ApplyLiveChanges();
+        }
+
+        const system::QuickSettingsState state = quickSettings_.State();
+        bool osdChanged = false;
+
+        if (!quickSettingsBaselineReady_)
+        {
+            // The initial refresh populates defaults; it must not flash an
+            // OSD on startup.
+            lastQuickSettings_ = state;
+            if (notify == system::QuickSettingsNotify::General)
+            {
+                quickSettingsBaselineReady_ = true;
+            }
+        }
+        else
+        {
+            const int beforeVolumePercent = lastQuickSettings_.volumeAvailable
+                ? static_cast<int>(std::lround(lastQuickSettings_.volume * 100.0f))
+                : -1;
+            const int volumePercent = state.volumeAvailable
+                ? static_cast<int>(std::lround(state.volume * 100.0f))
+                : -1;
+
+            const bool volumeChanged = state.volumeAvailable &&
+                volumePercent != beforeVolumePercent;
+            const bool muteChanged = state.volumeAvailable &&
+                state.volumeMuted != lastQuickSettings_.volumeMuted;
+            const bool brightnessChanged = state.brightnessAvailable &&
+                state.brightness != lastQuickSettings_.brightness;
+
+            if (mode_ == core::IslandMode::Idle && !modeTransitionActive_)
+            {
+                if (muteChanged && state.volumeMuted)
+                {
+                    ShowIdleOsd(
+                        core::IdleOsdKind::Muted,
+                        state.volume,
+                        volumePercent);
+                    osdChanged = true;
+                }
+                else if (volumeChanged || (muteChanged && !state.volumeMuted))
+                {
+                    ShowIdleOsd(
+                        core::IdleOsdKind::Volume,
+                        state.volume,
+                        volumePercent);
+                    osdChanged = true;
+                }
+                else if (brightnessChanged)
+                {
+                    ShowIdleOsd(
+                        core::IdleOsdKind::Brightness,
+                        static_cast<float>(state.brightness) / 100.0f,
+                        state.brightness);
+                    osdChanged = true;
+                }
+            }
+
+            lastQuickSettings_ = state;
+        }
+
+        if (mode_ == core::IslandMode::Idle)
+        {
+            // This is also where the first full refresh makes brightness
+            // availability known, which lets the worker start polling.
+            quickSettings_.SetBrightnessMonitoring(!modeTransitionActive_);
+            if (osdChanged && !UpdateIsland())
+            {
+                utils::Logger::Instance().Error(
+                    L"Failed to draw the idle volume/brightness OSD.");
+            }
+            UpdateAnimationTimer();
+        }
+        else if (mode_ == core::IslandMode::IdlePanel && !UpdateIsland())
+        {
+            utils::Logger::Instance().Error(
+                L"Failed to refresh the idle panel after a quick-settings change.");
+        }
+    }
+
+    void WindowManager::ShowIdleOsd(
+        core::IdleOsdKind kind,
+        float value,
+        int percent)
+    {
+        if (mode_ != core::IslandMode::Idle || modeTransitionActive_)
+        {
+            return;
+        }
+
+        const ULONGLONG now = ::GetTickCount64();
+        const bool wasVisible = idleOsdKind_ != core::IdleOsdKind::None;
+        const bool kindChanged = idleOsdKind_ != kind;
+        idleOsdKind_ = kind;
+        idleOsdTarget_ = std::clamp(value, 0.0f, 1.0f);
+        idleOsdPercent_ = std::clamp(percent, 0, 100);
+        if (!wasVisible || kindChanged)
+        {
+            // First appearance (or a different metric) starts at the true
+            // value; only repeated changes of the same metric animate.
+            idleOsdValue_ = idleOsdTarget_;
+            idleOsdShownAt_ = now;
+            lastOsdRender_ = 0;
+        }
+        else
+        {
+            // If the OSD was fading out, bring it fully back instantly.
+            idleOsdShownAt_ = now - kIdleOsdFadeInMs;
+        }
+        idleOsdLastChange_ = now;
+    }
+
+    void WindowManager::ResetIdleOsd()
+    {
+        idleOsdKind_ = core::IdleOsdKind::None;
+        idleOsdValue_ = 0.0f;
+        idleOsdTarget_ = 0.0f;
+        idleOsdPercent_ = 0;
+        idleOsdShownAt_ = 0;
+        idleOsdLastChange_ = 0;
+    }
+
     bool WindowManager::ApplyMediaSnapshot()
     {
         const ULONGLONG now = ::GetTickCount64();
@@ -1959,6 +2177,23 @@ namespace aether::window
         const bool callSessionChanged = wasCallSession != isCallSession_;
         if (callSessionChanged)
         {
+            // Capture the microphone only while a call is live: it feeds
+            // the call equalizer, and stopping it afterwards keeps Aether
+            // Island out of the system's microphone-in-use list.
+            if (isCallSession_)
+            {
+                if (!audioLevels_.StartMicrophone())
+                {
+                    utils::Logger::Instance().Warning(
+                        L"Microphone capture could not start; the call "
+                        L"equalizer will stay flat.");
+                }
+            }
+            else
+            {
+                audioLevels_.StopMicrophone();
+            }
+
             // Button meanings change between media and call layouts; drop any
             // stale hover label so it cannot name the wrong action.
             hoveredControl_ = core::IslandControl::None;

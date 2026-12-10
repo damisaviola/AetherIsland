@@ -62,6 +62,9 @@ namespace aether::window
         [[nodiscard]] float FractionFromPoint(POINT clientPoint) const;
         void HandleMediaUpdate();
         bool ApplyMediaSnapshot();
+        void HandleQuickSettingsChange(WPARAM reason);
+        void ShowIdleOsd(core::IdleOsdKind kind, float value, int percent);
+        void ResetIdleOsd();
         void UpdateProgressTimer();
         void StopProgressTimer();
         void UpdateClockTimer();
@@ -139,6 +142,19 @@ namespace aether::window
         ULONGLONG lastAnimationTick_{ 0 };
         ULONGLONG lastWaveformRender_{ 0 };
         ULONGLONG lastIdleRender_{ 0 };
+        ULONGLONG lastOsdRender_{ 0 };
+        // Transient mini OSD: kind/value/target plus the timers that drive
+        // the crossfade and the auto-dismiss.
+        core::IdleOsdKind idleOsdKind_{ core::IdleOsdKind::None };
+        float idleOsdValue_{ 0.0f };
+        float idleOsdTarget_{ 0.0f };
+        int idleOsdPercent_{ 0 };
+        ULONGLONG idleOsdShownAt_{ 0 };
+        ULONGLONG idleOsdLastChange_{ 0 };
+        // Baseline for deciding whether a quick-settings notification is a
+        // real change (and which OSD to show).
+        system::QuickSettingsState lastQuickSettings_{};
+        bool quickSettingsBaselineReady_{ false };
         rendering::IslandLayout transitionFrom_{};
         rendering::IslandLayout transitionTo_{};
         rendering::LayeredSurface surface_;

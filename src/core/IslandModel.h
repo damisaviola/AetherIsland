@@ -31,6 +31,16 @@ namespace aether::core
         Hangup
     };
 
+    // Transient content shown inside the idle pill when a system value
+    // changes (volume/brightness/mute), then crossfaded back to the clock.
+    enum class IdleOsdKind
+    {
+        None,
+        Volume,
+        Brightness,
+        Muted
+    };
+
     struct IslandMediaState
     {
         std::wstring title;
@@ -85,6 +95,12 @@ namespace aether::core
         float waveformPhaseSeconds{ 0.0f };
         bool waveformAnimated{ false };
         float idlePhaseSeconds{ 0.0f };
+        // Mini OSD inside the idle pill: alpha crossfades against the clock,
+        // osdValue animates the bar, osdPercent is the immediate readout.
+        IdleOsdKind idleOsdKind{ IdleOsdKind::None };
+        float idleOsdAlpha{ 0.0f };
+        float idleOsdValue{ 0.0f };
+        int idleOsdPercent{ 0 };
         // Real audio spectrum levels (0..1 per band) from loopback capture;
         // used instead of the synthesized animation when available.
         std::array<float, 5> waveformLevels{};

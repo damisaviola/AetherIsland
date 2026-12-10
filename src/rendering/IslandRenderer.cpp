@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cwchar>
 #include <iterator>
 #include <string>
 #include <string_view>
@@ -692,6 +693,11 @@ namespace aether::rendering
         if (mode == core::IslandMode::Idle)
         {
             DrawClock(layout, battery, animation);
+            if (animation.idleOsdKind != core::IdleOsdKind::None &&
+                animation.idleOsdAlpha > 0.001f)
+            {
+                DrawIdleOsd(layout, animation);
+            }
         }
         else if (mode == core::IslandMode::IdlePanel && layout.showIdlePanel)
         {
@@ -718,9 +724,13 @@ namespace aether::rendering
 
         if (layout.showWaveform)
         {
+            // Muted calls still show the static bars, but greyed out so the
+            // equalizer never implies live microphone input.
+            const bool waveformActive = media.isPlaying &&
+                !(animation.callMode && animation.callMuted);
             DrawWaveform(
                 layout.waveform,
-                media.isPlaying,
+                waveformActive,
                 animation.waveformAnimated,
                 animation.waveformPhaseSeconds,
                 animation.waveformReal ? &animation.waveformLevels : nullptr);
@@ -926,6 +936,14 @@ namespace aether::rendering
         SYSTEMTIME localTime{};
         ::GetLocalTime(&localTime);
 
+        // The clock crossfades out under the mini OSD; skip it entirely once
+        // fully transparent so the OSD frame stays cheap.
+        const float opacity = std::clamp(1.0f - animation.idleOsdAlpha, 0.0f, 1.0f);
+        if (opacity <= 0.001f)
+        {
+            return;
+        }
+
         wchar_t buffer[16]{};
         ::swprintf_s(
             buffer,
@@ -1004,11 +1022,12 @@ namespace aether::rendering
                     D2D1::Point2F(iconCenterX, clockCenterY),
                     iconRadius,
                     localTime,
-                    phase);
+                    phase,
+                    opacity);
 
                 float segmentX = clusterLeft + iconDiameter + iconGap;
 
-                brush_->SetColor(D2D1::ColorF(0xFFFFFF, 0.92f));
+                brush_->SetColor(D2D1::ColorF(0xFFFFFF, 0.92f * opacity));
                 renderTarget_->DrawText(
                     hours,
                     2,
@@ -1020,7 +1039,7 @@ namespace aether::rendering
 
                 const float blink =
                     0.35f + 0.65f * (0.5f + 0.5f * std::cos(phase * 6.283185307f));
-                brush_->SetColor(D2D1::ColorF(0xFFFFFF, 0.92f * blink));
+                brush_->SetColor(D2D1::ColorF(0xFFFFFF, 0.92f * blink * opacity));
                 renderTarget_->DrawText(
                     L":",
                     1,
@@ -1030,7 +1049,7 @@ namespace aether::rendering
                     D2D1_DRAW_TEXT_OPTIONS_NONE);
                 segmentX += colonWidth;
 
-                brush_->SetColor(D2D1::ColorF(0xFFFFFF, 0.92f));
+                brush_->SetColor(D2D1::ColorF(0xFFFFFF, 0.92f * opacity));
                 renderTarget_->DrawText(
                     minutes,
                     2,
@@ -1049,9 +1068,10 @@ namespace aether::rendering
                 D2D1::Point2F(zone.left + iconRadius + 1.0f, clockCenterY),
                 iconRadius,
                 localTime,
-                phase);
+                phase,
+                opacity);
 
-            brush_->SetColor(D2D1::ColorF(0xFFFFFF, 0.92f));
+            brush_->SetColor(D2D1::ColorF(0xFFFFFF, 0.92f * opacity));
             renderTarget_->DrawText(
                 buffer,
                 5,
@@ -1118,7 +1138,7 @@ namespace aether::rendering
             accentColor.r,
             accentColor.g,
             accentColor.b,
-            battery.charging || lowBattery ? 0.95f : 0.85f));
+            (battery.charging || lowBattery ? 0.95f : 0.85f) * opacity));
         renderTarget_->DrawText(
             percentBuffer,
             static_cast<UINT32>(wcslen(percentBuffer)),
@@ -1128,7 +1148,7 @@ namespace aether::rendering
             D2D1_DRAW_TEXT_OPTIONS_NONE);
 
         // Battery outline and nub.
-        brush_->SetColor(D2D1::ColorF(0xFFFFFF, 0.45f));
+        brush_->SetColor(D2D1::ColorF(0xFFFFFF, 0.45f * opacity));
         renderTarget_->DrawRoundedRectangle(
             D2D1::RoundedRect(
                 D2D1::RectF(bodyLeft, bodyTop, bodyRight, bodyTop + iconBodyHeight),
@@ -1165,7 +1185,7 @@ namespace aether::rendering
                 accentColor.r,
                 accentColor.g,
                 accentColor.b,
-                accentAlpha));
+                accentAlpha * opacity));
             renderTarget_->FillRoundedRectangle(
                 D2D1::RoundedRect(fillRect, 2.0f, 2.0f),
                 brush_.Get());
@@ -1181,7 +1201,7 @@ namespace aether::rendering
                 renderTarget_->PushAxisAlignedClip(
                     fillRect,
                     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                brush_->SetColor(D2D1::ColorF(0xFFFFFF, 0.22f));
+                brush_->SetColor(D2D1::ColorF(0xFFFFFF, 0.22f * opacity));
                 renderTarget_->FillRectangle(
                     D2D1::RectF(bandX, fillRect.top, bandX + bandWidth, fillRect.bottom),
                     brush_.Get());
@@ -1224,8 +1244,8 @@ namespace aether::rendering
                         {
                             const bool boltOnFill = fillWidth > iconBodyWidth * 0.5f;
                             brush_->SetColor(boltOnFill
-                                ? D2D1::ColorF(0x0B0B0E, 0.85f * boltPulse)
-                                : D2D1::ColorF(0x65D98B, 0.95f * boltPulse));
+                                ? D2D1::ColorF(0x0B0B0E, 0.85f * boltPulse * opacity)
+                                : D2D1::ColorF(0x65D98B, 0.95f * boltPulse * opacity));
                             renderTarget_->FillGeometry(boltGeometry.Get(), brush_.Get());
                         }
                     }
@@ -1238,12 +1258,13 @@ namespace aether::rendering
         D2D1_POINT_2F center,
         float radius,
         const SYSTEMTIME& time,
-        float phaseSeconds)
+        float phaseSeconds,
+        float opacity)
     {
         // Soft breathing on the ring keeps the idle pill feeling alive.
         const float ringAlpha = 0.78f + 0.12f * (0.5f + 0.5f * std::sin(phaseSeconds * 1.6f));
 
-        brush_->SetColor(D2D1::ColorF(0xFFFFFF, ringAlpha));
+        brush_->SetColor(D2D1::ColorF(0xFFFFFF, ringAlpha * opacity));
         renderTarget_->DrawEllipse(
             D2D1::Ellipse(center, radius, radius),
             brush_.Get(),
@@ -1273,7 +1294,7 @@ namespace aether::rendering
         const float minuteLength = radius * 0.80f;
         const float hourLength = radius * 0.55f;
 
-        brush_->SetColor(D2D1::ColorF(0xFFFFFF, 0.92f));
+        brush_->SetColor(D2D1::ColorF(0xFFFFFF, 0.92f * opacity));
         renderTarget_->DrawLine(
             center,
             D2D1::Point2F(
@@ -1291,6 +1312,109 @@ namespace aether::rendering
         renderTarget_->FillEllipse(
             D2D1::Ellipse(center, 0.85f, 0.85f),
             brush_.Get());
+    }
+
+    void IslandRenderer::DrawIdleOsd(
+        const IslandLayout& layout,
+        const core::IslandAnimationParams& animation)
+    {
+        const float alpha = std::clamp(animation.idleOsdAlpha, 0.0f, 1.0f);
+        if (animation.idleOsdKind == core::IdleOsdKind::None || alpha <= 0.001f)
+        {
+            return;
+        }
+
+        const float left = layout.capsule.left + 13.0f;
+        const float right = layout.capsule.right - 13.0f;
+        const float top = layout.capsule.top;
+        const float height = layout.capsule.Height();
+        const float centerY = top + height * 0.5f;
+
+        // A very small scale-up as it fades in keeps the transition lively
+        // without moving the capsule itself. Compose with (and restore) the
+        // existing DPI/margin transform instead of replacing it.
+        const D2D1_POINT_2F pivot = Center(layout.capsule);
+        const float scale = 0.94f + 0.06f * alpha;
+        D2D1_MATRIX_3X2_F previousTransform{};
+        renderTarget_->GetTransform(&previousTransform);
+        renderTarget_->SetTransform(
+            D2D1::Matrix3x2F::Scale(scale, scale, pivot) *
+            previousTransform);
+
+        const bool muted = animation.idleOsdKind == core::IdleOsdKind::Muted;
+        wchar_t glyph = 0xE767; // Volume speaker.
+        if (muted)
+        {
+            glyph = 0xE74F; // Speaker with slash.
+        }
+        else if (animation.idleOsdKind == core::IdleOsdKind::Brightness)
+        {
+            glyph = 0xE706; // Sun.
+        }
+
+        const wchar_t glyphText[2]{ glyph, L'\0' };
+        brush_->SetColor(D2D1::ColorF(
+            0xFFFFFF,
+            (muted ? 0.72f : 0.95f) * alpha));
+        renderTarget_->DrawText(
+            glyphText,
+            1,
+            toggleIconFormat_.Get(),
+            D2D1::RectF(left, top, left + 22.0f, top + height),
+            brush_.Get(),
+            D2D1_DRAW_TEXT_OPTIONS_NONE);
+
+        wchar_t percentText[8]{};
+        ::swprintf_s(
+            percentText,
+            L"%d%%",
+            std::clamp(animation.idleOsdPercent, 0, 100));
+
+        constexpr float percentWidth = 38.0f;
+        brush_->SetColor(D2D1::ColorF(
+            0xFFFFFF,
+            (muted ? 0.62f : 0.92f) * alpha));
+        renderTarget_->DrawText(
+            percentText,
+            static_cast<UINT32>(std::wcslen(percentText)),
+            clockFormat_.Get(),
+            D2D1::RectF(right - percentWidth, top, right, top + height),
+            brush_.Get(),
+            D2D1_DRAW_TEXT_OPTIONS_NONE);
+
+        // --- Volume/brightness track --------------------------------------
+        const float trackLeft = left + 26.0f;
+        const float trackRight = right - percentWidth - 9.0f;
+        constexpr float trackHeight = 4.0f;
+        const float trackTop = centerY - trackHeight * 0.5f;
+        const float trackRadius = trackHeight * 0.5f;
+
+        const D2D1_RECT_F trackRect =
+            D2D1::RectF(trackLeft, trackTop, trackRight, trackTop + trackHeight);
+        brush_->SetColor(D2D1::ColorF(0xFFFFFF, 0.16f * alpha));
+        renderTarget_->FillRoundedRectangle(
+            D2D1::RoundedRect(trackRect, trackRadius, trackRadius),
+            brush_.Get());
+
+        const float fraction = std::clamp(animation.idleOsdValue, 0.0f, 1.0f);
+        const float fillRight =
+            trackLeft + (trackRight - trackLeft) * fraction;
+        if (fillRight - trackLeft > 0.5f)
+        {
+            const D2D1_RECT_F fillRect =
+                D2D1::RectF(trackLeft, trackTop, fillRight, trackTop + trackHeight);
+            brush_->SetColor(D2D1::ColorF(
+                0xFFFFFF,
+                (muted ? 0.38f : 0.92f) * alpha));
+            renderTarget_->FillRoundedRectangle(
+                D2D1::RoundedRect(
+                    fillRect,
+                    std::min(trackRadius, (fillRight - trackLeft) * 0.5f),
+                    std::min(trackRadius, (fillRight - trackLeft) * 0.5f)),
+                brush_.Get());
+        }
+
+        renderTarget_->SetTransform(previousTransform);
     }
 
     void IslandRenderer::DrawIdlePanel(

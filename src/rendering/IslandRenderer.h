@@ -75,6 +75,9 @@ namespace aether::rendering
             const IslandLayout& layout,
             const core::BatteryInfo& battery,
             const core::IslandAnimationParams& animation);
+        void DrawIdleOsd(
+            const IslandLayout& layout,
+            const core::IslandAnimationParams& animation);
         void DrawIdlePanel(
             const IslandLayout& layout,
             const core::BatteryInfo& battery,
@@ -88,7 +91,8 @@ namespace aether::rendering
             D2D1_POINT_2F center,
             float radius,
             const SYSTEMTIME& time,
-            float phaseSeconds);
+            float phaseSeconds,
+            float opacity);
         void DrawWaveform(
             const RectF& bounds,
             bool isPlaying,

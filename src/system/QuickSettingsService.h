@@ -33,6 +33,16 @@ namespace aether::system
         struct QuickSettingsImpl;
     }
 
+    // Reason carried in the notify message's wParam so the window can react
+    // without always paying for a full radio re-enumeration.
+    enum class QuickSettingsNotify : WPARAM
+    {
+        General = 0,
+        Volume = 1,
+        Brightness = 2,
+        Radio = 3
+    };
+
     // Owns the Wi-Fi / Bluetooth / Airplane radios (WinRT) and the Windows
     // light/dark theme preference (registry). All radio enumeration and
     // toggling runs as fire-and-forget coroutines resumed on the caller's
@@ -63,6 +73,16 @@ namespace aether::system
 
         // Fire-and-forget refresh of every radio + the theme preference.
         void RequestRefresh();
+
+        // Cheap synchronous refresh of the two values that lack a reliable
+        // notification (volume has a callback, brightness is polled by the
+        // worker). Never touches the radios, so it can run on every notify.
+        void ApplyLiveChanges();
+
+        // Enables/disables the worker's periodic brightness readback. The
+        // island turns this on only while the idle pill is visible, keeping
+        // WMI polling out of the way everywhere else.
+        void SetBrightnessMonitoring(bool enabled);
 
         // Each toggle returns false when the radio is unavailable or an
         // operation is already in flight. The theme toggle is synchronous

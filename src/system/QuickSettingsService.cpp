@@ -33,6 +33,11 @@ namespace
     constexpr wchar_t kPersonalizeKey[] =
         L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
 
+    // While the idle pill is visible the worker re-reads brightness this
+    // often (on its own thread) so external FN/slider changes surface
+    // quickly without ever touching the UI thread.
+    constexpr ULONGLONG kBrightnessPollMs = 300;
+
     bool ReadDarkTheme()
     {
         DWORD lightTheme = 1;
@@ -117,7 +122,7 @@ namespace aether::system::detail
 {
     struct QuickSettingsImpl
     {
-        HWND notifyWindow{ nullptr };
+        std::atomic<HWND> notifyWindow{ nullptr };
         UINT notifyMessage{ 0 };
         QuickSettingsState state{};
         unsigned publishedBits{ 0 };
@@ -159,6 +164,11 @@ namespace aether::system::detail
         bool pendingBrightnessForce{ false };
         bool brightnessStop{ false };
 
+        // Periodic readback for external brightness changes (FN keys, the
+        // Windows slider). Written by the worker, read by the UI thread.
+        std::atomic<int> observedBrightness{ -1 };
+        std::atomic_bool brightnessMonitoring{ false };
+
         [[nodiscard]] static unsigned Pack(const QuickSettingsState& value) noexcept
         {
             unsigned packed = 0;
@@ -172,13 +182,18 @@ namespace aether::system::detail
             return packed;
         }
 
-        void PostNotify() noexcept
+        void PostNotify(QuickSettingsNotify reason) noexcept
         {
-            if (notifyWindow != nullptr &&
+            const HWND window = notifyWindow.load(std::memory_order_acquire);
+            if (window != nullptr &&
                 notifyMessage != 0 &&
-                ::IsWindow(notifyWindow) != FALSE)
+                ::IsWindow(window) != FALSE)
             {
-                ::PostMessageW(notifyWindow, notifyMessage, 0, 0);
+                ::PostMessageW(
+                    window,
+                    notifyMessage,
+                    static_cast<WPARAM>(reason),
+                    0);
             }
         }
 
@@ -199,7 +214,7 @@ namespace aether::system::detail
                 lastPublishedVolumePercent = volumePercent;
                 lastPublishedMuted = state.volumeMuted;
                 lastPublishedBrightness = state.brightness;
-                PostNotify();
+                PostNotify(QuickSettingsNotify::General);
             }
         }
     };
@@ -229,7 +244,7 @@ namespace aether::system
                 {
                     if (const auto locked = weak.lock())
                     {
-                        locked->PostNotify();
+                        locked->PostNotify(QuickSettingsNotify::Radio);
                     }
                 });
         }
@@ -313,7 +328,7 @@ namespace aether::system
             {
                 if (const auto locked = impl_.lock())
                 {
-                    locked->PostNotify();
+                    locked->PostNotify(QuickSettingsNotify::Volume);
                 }
                 return S_OK;
             }
@@ -456,9 +471,9 @@ namespace aether::system
             return impl.wbemServices != nullptr;
         }
 
-        int ReadBrightness(Impl& impl)
+        int QueryBrightness(IWbemServices* services)
         {
-            if (!EnsureWbemServices(impl))
+            if (services == nullptr)
             {
                 return -1;
             }
@@ -467,7 +482,7 @@ namespace aether::system
             BSTR query = ::SysAllocString(
                 L"SELECT CurrentBrightness FROM WmiMonitorBrightness");
             Microsoft::WRL::ComPtr<IEnumWbemClassObject> enumerator;
-            const HRESULT queryResult = impl.wbemServices->ExecQuery(
+            const HRESULT queryResult = services->ExecQuery(
                 language,
                 query,
                 WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
@@ -477,9 +492,6 @@ namespace aether::system
             ::SysFreeString(query);
             if (FAILED(queryResult) || !enumerator)
             {
-                aether::utils::Logger::Instance().Warning(
-                    L"WMI brightness query failed. HRESULT=0x" +
-                    FormatHResult(queryResult));
                 return -1;
             }
 
@@ -512,6 +524,15 @@ namespace aether::system
             }
             ::VariantClear(&value);
             return std::clamp(result, -1, 100);
+        }
+
+        int ReadBrightness(Impl& impl)
+        {
+            if (!EnsureWbemServices(impl))
+            {
+                return -1;
+            }
+            return QueryBrightness(impl.wbemServices.Get());
         }
 
         // Runs only on the brightness worker thread (its own MTA apartment
@@ -685,71 +706,138 @@ namespace aether::system
             }
 
             ULONGLONG lastApplyTick = 0;
+            ULONGLONG lastPollTick = 0;
             bool loggedFailure = false;
+            bool wasMonitoring = false;
+            int lastObserved = -1;
             while (true)
             {
                 int value = -1;
+                bool doPoll = false;
                 {
                     std::unique_lock lock(impl->brightnessMutex);
-                    impl->brightnessCondVar.wait(lock, [&impl]()
+
+                    if (!impl->brightnessMonitoring.load(std::memory_order_acquire) &&
+                        impl->pendingBrightness < 0 &&
+                        !impl->brightnessStop)
                     {
-                        return impl->brightnessStop || impl->pendingBrightness >= 0;
-                    });
+                        impl->brightnessCondVar.wait(lock, [&impl]()
+                        {
+                            return impl->brightnessStop ||
+                                impl->pendingBrightness >= 0 ||
+                                impl->brightnessMonitoring.load(
+                                    std::memory_order_acquire);
+                        });
+                    }
                     if (impl->brightnessStop)
                     {
                         break;
                     }
 
-                    value = impl->pendingBrightness;
-                    bool force = impl->pendingBrightnessForce;
-                    if (!force && lastApplyTick != 0)
+                    const bool monitoring =
+                        impl->brightnessMonitoring.load(std::memory_order_acquire);
+                    if (monitoring != wasMonitoring)
                     {
-                        const ULONGLONG elapsed = ::GetTickCount64() - lastApplyTick;
-                        if (elapsed < 40)
+                        if (monitoring)
                         {
+                            // New monitoring period: treat the first read as a
+                            // baseline, not as a change to announce.
+                            lastObserved = -1;
+                            lastPollTick = 0;
+                        }
+                        wasMonitoring = monitoring;
+                    }
+
+                    value = impl->pendingBrightness;
+                    if (value >= 0)
+                    {
+                        const ULONGLONG now = ::GetTickCount64();
+                        const bool force = impl->pendingBrightnessForce;
+                        if (!force && lastApplyTick != 0 &&
+                            now - lastApplyTick < 40)
+                        {
+                            // Let a drag coalesce: wait out the throttle, then
+                            // apply only the newest queued value.
                             impl->brightnessCondVar.wait_for(
                                 lock,
-                                std::chrono::milliseconds(40 - elapsed),
-                                [&impl]()
-                                {
-                                    return impl->brightnessStop ||
-                                        impl->pendingBrightness >= 0;
-                                });
+                                std::chrono::milliseconds(
+                                    40 - (now - lastApplyTick)));
                             if (impl->brightnessStop)
                             {
                                 break;
                             }
                             value = impl->pendingBrightness;
-                            force = impl->pendingBrightnessForce;
+                        }
+
+                        if (value >= 0)
+                        {
+                            impl->pendingBrightness = -1;
+                            impl->pendingBrightnessForce = false;
                         }
                     }
 
-                    if (value == impl->pendingBrightness)
+                    if (value < 0 && monitoring)
                     {
-                        impl->pendingBrightness = -1;
-                        impl->pendingBrightnessForce = false;
+                        const ULONGLONG now = ::GetTickCount64();
+                        if (lastPollTick != 0 &&
+                            now - lastPollTick < kBrightnessPollMs)
+                        {
+                            impl->brightnessCondVar.wait_for(
+                                lock,
+                                std::chrono::milliseconds(
+                                    kBrightnessPollMs -
+                                    (now - lastPollTick)));
+                            if (impl->brightnessStop)
+                            {
+                                break;
+                            }
+                            // A write is more urgent than a readback; let the
+                            // next pass apply it first.
+                            if (impl->pendingBrightness >= 0 ||
+                                !impl->brightnessMonitoring.load(
+                                    std::memory_order_acquire))
+                            {
+                                continue;
+                            }
+                        }
+                        doPoll = true;
                     }
                 }
 
-                if (value < 0)
+                if (value >= 0)
                 {
+                    bool applied = false;
+                    if (services && inSignature && !objectPath.empty())
+                    {
+                        applied = ApplyBrightnessOnWorker(
+                            services.Get(),
+                            inSignature.Get(),
+                            objectPath,
+                            value,
+                            loggedFailure);
+                    }
+                    lastApplyTick = ::GetTickCount64();
+                    if (applied)
+                    {
+                        loggedFailure = false;
+                    }
                     continue;
                 }
 
-                bool applied = false;
-                if (services && inSignature && !objectPath.empty())
+                if (doPoll && services)
                 {
-                    applied = ApplyBrightnessOnWorker(
-                        services.Get(),
-                        inSignature.Get(),
-                        objectPath,
-                        value,
-                        loggedFailure);
-                }
-                lastApplyTick = ::GetTickCount64();
-                if (applied)
-                {
-                    loggedFailure = false;
+                    const int observed = QueryBrightness(services.Get());
+                    lastPollTick = ::GetTickCount64();
+                    if (observed >= 0)
+                    {
+                        impl->observedBrightness.store(
+                            observed, std::memory_order_release);
+                        if (lastObserved >= 0 && observed != lastObserved)
+                        {
+                            impl->PostNotify(QuickSettingsNotify::Brightness);
+                        }
+                        lastObserved = observed;
+                    }
                 }
             }
 
@@ -982,7 +1070,7 @@ namespace aether::system
     bool QuickSettingsService::Initialize(HWND notifyWindow, UINT notifyMessage)
     {
         impl_ = std::make_shared<Impl>();
-        impl_->notifyWindow = notifyWindow;
+        impl_->notifyWindow.store(notifyWindow, std::memory_order_release);
         impl_->notifyMessage = notifyMessage;
         impl_->state.darkTheme = ReadDarkTheme();
 
@@ -1012,7 +1100,7 @@ namespace aether::system
             return;
         }
 
-        impl_->notifyWindow = nullptr;
+        impl_->notifyWindow.store(nullptr, std::memory_order_release);
         if (impl_->volumeEndpoint && impl_->volumeCallback)
         {
             impl_->volumeEndpoint->UnregisterControlChangeNotify(
@@ -1050,6 +1138,56 @@ namespace aether::system
             // thread's apartment when enumeration finishes.
             RefreshAsync(impl_);
         }
+    }
+
+    void QuickSettingsService::ApplyLiveChanges()
+    {
+        if (!impl_)
+        {
+            return;
+        }
+
+        QuickSettingsState next = impl_->state;
+        ReadVolumeInto(impl_, next);
+        if (impl_->brightnessMonitoring.load(std::memory_order_acquire))
+        {
+            const int observed =
+                impl_->observedBrightness.load(std::memory_order_acquire);
+            if (observed >= 0)
+            {
+                next.brightness = observed;
+                next.brightnessAvailable = true;
+            }
+        }
+        impl_->state = next;
+        // No publish here: the caller reads State() immediately, and posting
+        // a message from inside a message handler could ping-pong. Full
+        // refreshes still publish through PublishIfChanged().
+    }
+
+    void QuickSettingsService::SetBrightnessMonitoring(bool enabled)
+    {
+        if (!impl_)
+        {
+            return;
+        }
+
+        // Never poll on machines whose panel does not expose a brightness
+        // value; the first refresh decides availability.
+        const bool effective = enabled && impl_->state.brightnessAvailable;
+        if (impl_->brightnessMonitoring.exchange(
+                effective, std::memory_order_acq_rel) == effective)
+        {
+            return;
+        }
+
+        if (effective)
+        {
+            // Discard any stale reading from an earlier monitoring period;
+            // the first poll becomes the new baseline.
+            impl_->observedBrightness.store(-1, std::memory_order_release);
+        }
+        impl_->brightnessCondVar.notify_all();
     }
 
     bool QuickSettingsService::ToggleWifi()

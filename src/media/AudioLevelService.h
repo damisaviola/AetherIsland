@@ -14,10 +14,15 @@ namespace aether::media
         bool valid{ false };
     };
 
-    // Captures system audio through WASAPI loopback on a background thread
-    // and publishes smoothed spectrum band levels (0..1) for a reactive
-    // waveform. Silently unavailable when no suitable render endpoint or
-    // format exists; callers fall back to synthesized animation.
+    // Captures audio through WASAPI on background threads and publishes
+    // smoothed spectrum band levels (0..1) for a reactive waveform. Two
+    // independent channels exist:
+    //  - Start()          system render loopback (what the speakers play)
+    //  - StartMicrophone() default communications capture (our own voice)
+    // The microphone channel is started only while a call is active so the
+    // app does not sit on the microphone at all times. Both are silently
+    // unavailable when no suitable endpoint or format exists; callers fall
+    // back to synthesized animation.
     class AudioLevelService final
     {
     public:
@@ -32,15 +37,32 @@ namespace aether::media
         bool Start();
         void Stop();
 
+        // Captures the default communications microphone. Idempotent: safe
+        // to call on every call-state update.
+        bool StartMicrophone();
+        void StopMicrophone();
+
         [[nodiscard]] AudioLevels Snapshot() const;
+        [[nodiscard]] AudioLevels MicrophoneSnapshot() const;
 
     private:
-        void ThreadMain();
+        struct Channel final
+        {
+            Channel();
 
-        std::thread thread_;
-        std::atomic_bool stopping_{ false };
-        std::atomic_bool running_{ false };
-        std::array<std::atomic<float>, 5> levels_{};
-        std::atomic<ULONGLONG> lastUpdateTick_{ 0 };
+            std::thread thread;
+            std::atomic_bool stopping{ false };
+            std::atomic_bool running{ false };
+            std::array<std::atomic<float>, 5> levels{};
+            std::atomic<ULONGLONG> lastUpdateTick{ 0 };
+        };
+
+        static bool StartChannel(Channel& channel, bool loopback);
+        static void StopChannel(Channel& channel);
+        static AudioLevels ReadSnapshot(const Channel& channel) noexcept;
+        static void ThreadMain(Channel& channel, bool loopback);
+
+        Channel output_;
+        Channel microphone_;
     };
 }

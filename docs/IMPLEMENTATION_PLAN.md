@@ -331,6 +331,21 @@ Aplikasi Win32 kosong yang buildable dan runnable. Belum ada Dynamic Island.
   spawn dari objek kelas biasa selalu gagal. Selama panel terbuka, state
   dibaca ulang tiap detik oleh timer jam sehingga perubahan brightness
   eksternal (FN/Wi-Fi slider Windows) ikut tersinkron ke slider.
+- Mini OSD idle (setelah Phase 8): perubahan volume, mute, atau brightness
+  saat island dalam mode Idle memunculkan OSD singkat di dalam pill —
+  ikon speaker/sun (U+E767/U+E706, mute memakai U+E74F) + trek + persen —
+  lalu crossfade kembali ke jam setelah ~1,3 dtk tanpa perubahan. Jam
+  memudar keluar bersamaan (draw clock diberi parameter opacity) dan isi
+  OSD memakai transform yang dikomposisikan dengan transform DPI/margin
+  yang sudah ada, bukan menggantikannya. Volume/mute memakai callback
+  WASAPI yang sudah ada sehingga tampil seketika; brightness tidak punya
+  event, jadi worker WMI yang sama kini melakukan polling baca tiap 300 ms
+  hanya selama pill idle terlihat (`SetBrightnessMonitoring`) dan hanya
+  memposting notifikasi saat nilai berubah (wParam alasan
+  `QuickSettingsNotify`), sehingga tidak ada WMI di UI thread. Nilai
+  dibulatkan ke persen dan dianimasikan halus (frame 16 ms) hanya selama
+  fade/hold; setelah OSD hilang animation pump berhenti lagi. Panel dan
+  chip radio tetap memakai alur refresh penuh seperti sebelumnya.
 - Redesign media minimalis (setelah Phase 8): judul/artis tidak lagi
   ditampilkan pada pill compact; compact hanya artwork + bar frekuensi
   yang berkelompok rapi di tengah (tidak menyebar ke tepi). Menekan pill
@@ -338,7 +353,12 @@ Aplikasi Win32 kosong yang buildable dan runnable. Belum ada Dynamic Island.
   ada, plus bar frekuensi, progress, dan kontrol. Bar
   digerakkan level spektrum asli dari capture loopback WASAPI (endpoint
   multimedia default) + FFT 2048 di thread `AudioLevelService`, dengan
-  fallback animasi sintetis bila capture tidak tersedia. Drop shadow
+  fallback animasi sintetis bila capture tidak tersedia. Saat panggilan
+  suara aktif, bar yang sama menggunakan endpoint capture komunikasi
+  default (mikrofon yang dipakai Discord) sehingga bergerak sesuai suara
+  kita sendiri; capture mikrofon hanya hidup selama panggilan dan berhenti
+  saat panggilan selesai. Saat mute/deafen, bar dibekukan dan diwarnai abu
+  agar tidak memberi kesan ada input. Drop shadow
   dihapus seluruhnya (rendering maupun konstanta), menyisakan border tipis.
   Status selain Playing (termasuk Paused) langsung diarahkan ke Idle, dan
   klik pada pill idle tidak membuka media — media hanya muncul saat
@@ -581,6 +601,14 @@ Aplikasi Win32 kosong yang buildable dan runnable. Belum ada Dynamic Island.
   yang terbuka — tidak ada lagi `SendInput` di jalur ini. Saat Discord tidak
   terhubung ke voice channel, island tetap Idle (tidak ada deteksi palsu)
   dan log bersih dari WARN/ERROR.
+- Equalizer panggilan (live): `AudioLevelService` kini punya kanal mikrofon
+  terpisah (endpoint capture komunikasi default). Kanal ini dinyalakan
+  hanya saat sesi panggilan terdeteksi dan dimatikan saat panggilan
+  berakhir (tidak ada indikator mikrofon aktif saat idle). Bar frekuensi
+  pada detail Discord memakai level mikrofon, jadi bergerak saat kita
+  berbicara, bukan mengikuti audio keluar; mute/deafen membekukan bar dan
+  mewarnainya abu. Build Debug/Release bersih dengan `/W4` dan
+  warnings-as-errors; log start capture tercatat benar.
 - Panel idle (live): klik pill idle membuka panel 425×210 — kalender
   Desember 2026 terbukti benar (1 Des = Selasa, hari pertama locale
   Senin; tanggal 8 ter-highlight), baterai 100% • Charging terbaca,

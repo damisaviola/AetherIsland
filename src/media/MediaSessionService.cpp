@@ -899,15 +899,21 @@ namespace aether::media
         const Session& session,
         const std::wstring& signature)
     {
+        // A different track (or source) invalidates the previous cover even
+        // though the SMTC session object is the same. Without this reset the
+        // first successful image would stick to the pill for every following
+        // track in that session, because the old artwork is non-null and the
+        // fetch below would keep returning early.
+        if (signature != artworkSignature_)
+        {
+            artwork_.reset();
+            artworkSignature_ = signature;
+            artworkAttempts_ = 0;
+        }
+
         if (artwork_)
         {
             return;
-        }
-
-        if (signature != artworkSignature_)
-        {
-            artworkSignature_ = signature;
-            artworkAttempts_ = 0;
         }
 
         // Some sources (notably web browsers playing YouTube) populate the

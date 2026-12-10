@@ -13,8 +13,9 @@ Transport Controls (SMTC) sessions — without opening the player app.
 
 | File | Description |
 | --- | --- |
-| `AetherIsland-v1.0.0-win-x64.zip` | Portable build. Extract it and run `AetherIsland.exe`. |
-| `AetherIsland-v1.0.0-win-x64.msix` | Unsigned MSIX package, for testing only. |
+| `AetherIsland-v1.2.0-win-x64.exe` | Standalone portable build. Run `AetherIsland.exe`. |
+| `AetherIsland-v1.2.0-win-x64.zip` | Portable build with README. Extract it and run `AetherIsland.exe`. |
+| `AetherIsland-v1.2.0-win-x64.msix` | Unsigned MSIX package, for testing only. |
 
 Downloads are available on the
 [Releases](https://github.com/damisaviola/AetherIsland/releases) page.
@@ -45,12 +46,22 @@ Requires **Windows 11 x64**.
   motion stays smooth
   with no input lag; releasing a slider reads the authoritative value
   back from the system.
+- **Inline mini OSD** — when volume, mute, or brightness changes while the
+  island is idle, the pill crossfades from the clock to a transient
+  icon + track + percentage readout, then fades back after a short hold.
+  Volume and mute ride the WASAPI change callback; brightness is polled by
+  the existing WMI worker every 300 ms *only while idle*, so FN keys and the
+  Windows slider sync without touching the UI thread. Fades, a tiny scale,
+  and smoothed bar motion run on the normal animation pump, which parks
+  itself again once the OSD is gone.
 - **Real-time SMTC media** — title, artist, album, artwork, timeline, and
   playback status follow the active Windows session.
 - **Transport controls** — previous, play/pause, next, plus seek by clicking
   or dragging the progress bar.
 - **Real audio visualization** — frequency bars driven by the actual audio
-  spectrum via WASAPI loopback + FFT.
+  spectrum via WASAPI loopback + FFT. During voice calls the bars switch to
+  the default communications microphone, so they react to your own voice
+  (like Discord's in-call meter) and stay flat/grey while muted.
 - **Voice call UI** — participant/channel name, call timer, microphone and
   deafen controls via SMTC sessions or Discord detection, plus an end-call
   button drawn from `assets/icons/end-call-icon.png`. For Discord voice
@@ -162,6 +173,6 @@ MSBuild/MSVC**. No external package dependencies.
 
 ## Status
 
-Version `1.0.0` — all development phases (1–8) are complete, including MSIX
+Version `1.2.0` — all development phases (1–8) are complete, including MSIX
 packaging and performance validation. Implementation details are available
 in [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md).

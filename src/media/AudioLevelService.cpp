@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <string>
 #include <vector>
 #include <wrl/client.h>
 
@@ -123,13 +124,15 @@ namespace
 
 namespace aether::media
 {
-    AudioLevelService::AudioLevelService()
+    AudioLevelService::Channel::Channel()
     {
-        for (auto& level : levels_)
+        for (auto& level : levels)
         {
             level.store(0.0f, std::memory_order_relaxed);
         }
     }
+
+    AudioLevelService::AudioLevelService() = default;
 
     AudioLevelService::~AudioLevelService()
     {
@@ -138,17 +141,48 @@ namespace aether::media
 
     bool AudioLevelService::Start()
     {
-        if (thread_.joinable())
+        return StartChannel(output_, true);
+    }
+
+    void AudioLevelService::Stop()
+    {
+        StopChannel(microphone_);
+        StopChannel(output_);
+    }
+
+    bool AudioLevelService::StartMicrophone()
+    {
+        return StartChannel(microphone_, false);
+    }
+
+    void AudioLevelService::StopMicrophone()
+    {
+        StopChannel(microphone_);
+    }
+
+    AudioLevels AudioLevelService::Snapshot() const
+    {
+        return ReadSnapshot(output_);
+    }
+
+    AudioLevels AudioLevelService::MicrophoneSnapshot() const
+    {
+        return ReadSnapshot(microphone_);
+    }
+
+    bool AudioLevelService::StartChannel(Channel& channel, bool loopback)
+    {
+        if (channel.thread.joinable())
         {
             return true;
         }
 
-        stopping_.store(false, std::memory_order_release);
+        channel.stopping.store(false, std::memory_order_release);
         try
         {
-            thread_ = std::thread([this]()
+            channel.thread = std::thread([&channel, loopback]()
             {
-                ThreadMain();
+                ThreadMain(channel, loopback);
             });
         }
         catch (...)
@@ -159,41 +193,47 @@ namespace aether::media
         return true;
     }
 
-    void AudioLevelService::Stop()
+    void AudioLevelService::StopChannel(Channel& channel)
     {
-        stopping_.store(true, std::memory_order_release);
-        if (thread_.joinable())
+        channel.stopping.store(true, std::memory_order_release);
+        if (channel.thread.joinable())
         {
-            thread_.join();
+            channel.thread.join();
         }
-        running_.store(false, std::memory_order_release);
+        channel.running.store(false, std::memory_order_release);
     }
 
-    AudioLevels AudioLevelService::Snapshot() const
+    AudioLevels AudioLevelService::ReadSnapshot(const Channel& channel) noexcept
     {
         AudioLevels result;
-        const ULONGLONG lastUpdate = lastUpdateTick_.load(std::memory_order_acquire);
+        const ULONGLONG lastUpdate =
+            channel.lastUpdateTick.load(std::memory_order_acquire);
         if (lastUpdate == 0 || ::GetTickCount64() - lastUpdate > 1500)
         {
             return result;
         }
 
         result.valid = true;
-        for (std::size_t i = 0; i < levels_.size(); ++i)
+        for (std::size_t i = 0; i < channel.levels.size(); ++i)
         {
-            result.values[i] = levels_[i].load(std::memory_order_relaxed);
+            result.values[i] =
+                channel.levels[i].load(std::memory_order_relaxed);
         }
 
         return result;
     }
 
-    void AudioLevelService::ThreadMain()
+    void AudioLevelService::ThreadMain(Channel& channel, bool loopback)
     {
+        const std::wstring source = loopback
+            ? L"Audio loopback"
+            : L"Microphone";
+
         const HRESULT comResult = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         const bool comInitialized = SUCCEEDED(comResult);
         if (FAILED(comResult) && comResult != RPC_E_CHANGED_MODE)
         {
-            LogFailure(L"Audio loopback COM initialization failed.", comResult);
+            LogFailure(source + L" COM initialization failed.", comResult);
             return;
         }
 
@@ -206,19 +246,22 @@ namespace aether::media
             reinterpret_cast<void**>(enumerator.GetAddressOf()));
         if (FAILED(result))
         {
-            LogFailure(L"Audio loopback enumerator creation failed.", result);
+            LogFailure(source + L" enumerator creation failed.", result);
             if (comInitialized) ::CoUninitialize();
             return;
         }
 
+        // Loopback listens to the speakers; the microphone channel listens
+        // to the default *communications* capture device, which is what
+        // Discord uses for voice.
         ComPtr<IMMDevice> device;
         result = enumerator->GetDefaultAudioEndpoint(
-            eRender,
-            eMultimedia,
+            loopback ? eRender : eCapture,
+            loopback ? eMultimedia : eCommunications,
             device.GetAddressOf());
         if (FAILED(result))
         {
-            LogFailure(L"Audio loopback endpoint lookup failed.", result);
+            LogFailure(source + L" endpoint lookup failed.", result);
             if (comInitialized) ::CoUninitialize();
             return;
         }
@@ -231,7 +274,7 @@ namespace aether::media
             reinterpret_cast<void**>(client.GetAddressOf()));
         if (FAILED(result))
         {
-            LogFailure(L"Audio loopback client activation failed.", result);
+            LogFailure(source + L" client activation failed.", result);
             if (comInitialized) ::CoUninitialize();
             return;
         }
@@ -240,7 +283,7 @@ namespace aether::media
         result = client->GetMixFormat(&mixFormat);
         if (FAILED(result) || mixFormat == nullptr)
         {
-            LogFailure(L"Audio loopback format lookup failed.", result);
+            LogFailure(source + L" format lookup failed.", result);
             if (comInitialized) ::CoUninitialize();
             return;
         }
@@ -290,7 +333,7 @@ namespace aether::media
             mixFormat->nSamplesPerSec == 0 || mixFormat->nBlockAlign == 0)
         {
             utils::Logger::Instance().Warning(
-                L"Audio loopback format is not supported by the reactive waveform.");
+                source + L" format is not supported by the reactive waveform.");
             if (comInitialized) ::CoUninitialize();
             return;
         }
@@ -301,14 +344,14 @@ namespace aether::media
 
         result = client->Initialize(
             AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK,
+            loopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0,
             10000000,
             0,
             mixFormat,
             nullptr);
         if (FAILED(result))
         {
-            LogFailure(L"Audio loopback initialization failed.", result);
+            LogFailure(source + L" initialization failed.", result);
             if (comInitialized) ::CoUninitialize();
             return;
         }
@@ -319,7 +362,7 @@ namespace aether::media
             reinterpret_cast<void**>(captureClient.GetAddressOf()));
         if (FAILED(result))
         {
-            LogFailure(L"Audio loopback capture service lookup failed.", result);
+            LogFailure(source + L" capture service lookup failed.", result);
             if (comInitialized) ::CoUninitialize();
             return;
         }
@@ -328,7 +371,7 @@ namespace aether::media
         result = client->GetBufferSize(&bufferFrames);
         if (FAILED(result) || bufferFrames == 0)
         {
-            LogFailure(L"Audio loopback buffer size lookup failed.", result);
+            LogFailure(source + L" buffer size lookup failed.", result);
             if (comInitialized) ::CoUninitialize();
             return;
         }
@@ -336,29 +379,28 @@ namespace aether::media
         result = client->Start();
         if (FAILED(result))
         {
-            LogFailure(L"Audio loopback start failed.", result);
+            LogFailure(source + L" start failed.", result);
             if (comInitialized) ::CoUninitialize();
             return;
         }
 
-        running_.store(true, std::memory_order_release);
+        channel.running.store(true, std::memory_order_release);
         utils::Logger::Instance().Info(
-            L"Audio loopback capture started for the reactive waveform (" +
+            source + L" capture started for the reactive waveform (" +
             std::to_wstring(sampleRate) + L" Hz, " +
             std::to_wstring(channels) + L" channels, float=" +
             std::to_wstring(isFloat ? 1 : 0) + L").");
 
         std::deque<float> accumulator;
         float smoothed[5]{};
-        bool loggedFirstPacket = false;
 
-        while (!stopping_.load(std::memory_order_acquire))
+        while (!channel.stopping.load(std::memory_order_acquire))
         {
             UINT32 padding = 0;
             result = client->GetCurrentPadding(&padding);
             if (FAILED(result))
             {
-                LogFailure(L"Audio loopback padding read failed.", result);
+                LogFailure(source + L" padding read failed.", result);
                 break;
             }
 
@@ -375,16 +417,6 @@ namespace aether::media
             UINT64 qpcPosition = 0;
             result = captureClient->GetBuffer(
                 &data, &frames, &flags, &devicePosition, &qpcPosition);
-            if (!loggedFirstPacket)
-            {
-                loggedFirstPacket = true;
-                wchar_t buffer[24]{};
-                ::swprintf_s(buffer, L"0x%08X", static_cast<unsigned int>(result));
-                utils::Logger::Instance().Info(
-                    L"Audio loopback first poll: result=" + std::wstring(buffer) +
-                    L" frames=" + std::to_wstring(frames) +
-                    L" flags=" + std::to_wstring(flags) + L".");
-            }
 
             if (result == AUDCLNT_S_BUFFER_EMPTY)
             {
@@ -394,68 +426,39 @@ namespace aether::media
 
             if (FAILED(result))
             {
-                LogFailure(L"Audio loopback buffer read failed.", result);
+                LogFailure(source + L" buffer read failed.", result);
                 break;
             }
 
             const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
-            if (!loggedFirstPacket && frames > 0)
-            {
-                loggedFirstPacket = true;
-                float maxAbs = 0.0f;
-                if (data != nullptr && !silent)
-                {
-                    for (UINT32 frame = 0; frame < frames; ++frame)
-                    {
-                        const BYTE* frameData = data + frame * static_cast<UINT32>(blockAlign);
-                        if (isFloat)
-                        {
-                            const auto* samples = reinterpret_cast<const float*>(frameData);
-                            for (int channel = 0; channel < channels; ++channel)
-                            {
-                                maxAbs = std::max(maxAbs, std::abs(samples[channel]));
-                            }
-                        }
-                        else
-                        {
-                            const auto* samples = reinterpret_cast<const int16_t*>(frameData);
-                            for (int channel = 0; channel < channels; ++channel)
-                            {
-                                maxAbs = std::max(
-                                    maxAbs,
-                                    std::abs(static_cast<float>(samples[channel]) / 32768.0f));
-                            }
-                        }
-                    }
-                }
-
-                wchar_t buffer[64]{};
-                ::swprintf_s(buffer, L"%.6f", maxAbs);
-                utils::Logger::Instance().Info(
-                    L"Audio loopback first packet: frames=" +
-                    std::to_wstring(frames) + L" silent=" +
-                    std::to_wstring(silent ? 1 : 0) + L" maxAbs=" + buffer + L".");
-            }
             if (data != nullptr && !silent)
             {
                 for (UINT32 frame = 0; frame < frames; ++frame)
                 {
-                    const BYTE* frameData = data + frame * static_cast<UINT32>(blockAlign);
+                    const BYTE* frameData =
+                        data + frame * static_cast<UINT32>(blockAlign);
                     float mono = 0.0f;
                     if (isFloat)
                     {
-                        const auto* samples = reinterpret_cast<const float*>(frameData);
-                        for (int channel = 0; channel < channels; ++channel)
+                        const auto* samples =
+                            reinterpret_cast<const float*>(frameData);
+                        for (int channelIndex = 0;
+                            channelIndex < channels;
+                            ++channelIndex)
                         {
-                            mono += samples[channel];
+                            mono += samples[channelIndex];
                         }
                     }
                     else
                     {
-                        const auto* samples = reinterpret_cast<const int16_t*>(frameData);
-                        for (int channel = 0; channel < channels; ++channel)
+                        const auto* samples =
+                            reinterpret_cast<const int16_t*>(frameData);
+                        for (int channelIndex = 0;
+                            channelIndex < channels;
+                            ++channelIndex)
                         {
-                            mono += static_cast<float>(samples[channel]) / 32768.0f;
+                            mono += static_cast<float>(
+                                samples[channelIndex]) / 32768.0f;
                         }
                     }
 
@@ -482,16 +485,18 @@ namespace aether::media
                 }
 
                 AnalyzeBlock(block, sampleRate, smoothed);
-                for (std::size_t i = 0; i < levels_.size(); ++i)
+                for (std::size_t i = 0; i < channel.levels.size(); ++i)
                 {
-                    levels_[i].store(smoothed[i], std::memory_order_relaxed);
+                    channel.levels[i].store(
+                        smoothed[i], std::memory_order_relaxed);
                 }
-                lastUpdateTick_.store(::GetTickCount64(), std::memory_order_release);
+                channel.lastUpdateTick.store(
+                    ::GetTickCount64(), std::memory_order_release);
             }
         }
 
         client->Stop();
-        running_.store(false, std::memory_order_release);
+        channel.running.store(false, std::memory_order_release);
         if (comInitialized)
         {
             ::CoUninitialize();
