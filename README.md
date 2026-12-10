@@ -26,16 +26,50 @@ Requires **Windows 11 x64**.
 
 ## Key Features
 
-- **Three island states** — idle (clock + battery), compact (artwork +
-  frequency bars), and expanded (media details + controls).
+- **Three island states** — idle (clock glyph + time + battery), compact
+  (artwork + frequency bars), and expanded (media details + controls).
+- **Idle panel** — clicking the idle pill opens a detail panel at the
+  expanded size: a mini calendar of the current month (locale-aware first
+  weekday, today highlighted), the time and date, battery percent with
+  charging state or estimated runtime left, and four quick-toggle chips —
+  Wi-Fi, Bluetooth, Airplane mode, and Dark theme. Radio states are read
+  back from Windows after every toggle (and refreshed on external changes
+  via radio events), so the chips always show the real state; unavailable
+  radios render dimmed. All radio work is asynchronous and the settled
+  panel runs no animation loop, keeping it instant and featherweight.
+  Between the battery row and the chips sit two icon sliders — master
+  volume (WASAPI; click the speaker icon to mute) and display brightness
+  (WMI) — with thin tracks, green fill, and a white thumb that grows on
+  hover/drag. Dragging updates the fill instantly while hardware writes
+  are quantized (volume) or throttled on a worker thread (brightness), so
+  motion stays smooth
+  with no input lag; releasing a slider reads the authoritative value
+  back from the system.
 - **Real-time SMTC media** — title, artist, album, artwork, timeline, and
   playback status follow the active Windows session.
 - **Transport controls** — previous, play/pause, next, plus seek by clicking
   or dragging the progress bar.
 - **Real audio visualization** — frequency bars driven by the actual audio
   spectrum via WASAPI loopback + FFT.
-- **Voice call UI** — participant/channel name, call timer, and
-  microphone/deafen controls via SMTC sessions or Discord detection.
+- **Voice call UI** — participant/channel name, call timer, microphone and
+  deafen controls via SMTC sessions or Discord detection, plus an end-call
+  button drawn from `assets/icons/end-call-icon.png`. For Discord voice
+  calls, all three call controls act on the client's own voice-panel buttons
+  through UI Automation (end call presses *Disconnect*; mute/deafen toggle
+  the *Mute* / *Deafen* buttons in place — no synthetic keyboard shortcuts,
+  so no stray terminal windows). The island reads Discord's real
+  mute/deafen state back (on toggle and on a ~1 s poll while in a call,
+  ~3 s otherwise) and syncs its icons to it; the presence of the *Disconnect*
+  button also detects a voice connection directly, so even a silent call
+  (no audio flowing) shows the call UI.
+- **Hover tooltips** — hovering any expanded control shows a small label
+  naming the action (Previous, Play/Pause, Next, Mute/Unmute,
+  Deafen/Undeafen, End call).
+- **Instant animations** — state transitions are driven by a dedicated
+  8 ms high-resolution waitable timer (instead of the ~15.6 ms system
+  `WM_TIMER` tick), start moving on the same click that triggers them, and
+  reuse a grow-only layered surface, so expanding, collapsing, and hover
+  feedback feel immediate.
 - **Tray menu** — Idle/Compact/Expanded previews, *Start with Windows*
   autostart toggle, and Exit.
 - **Native and lightweight** — Win32 + Direct2D/DirectWrite, never steals

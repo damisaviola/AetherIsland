@@ -15,6 +15,9 @@ namespace aether::config
     inline constexpr int kCompactCapsuleHeight = 32;
     inline constexpr int kExpandedCapsuleWidth = 340;
     inline constexpr int kExpandedCapsuleHeight = 168;
+    // The idle panel shares the expanded width but is taller to fit the
+    // calendar plus volume/brightness sliders without crowding.
+    inline constexpr int kIdlePanelCapsuleHeight = 200;
     inline constexpr int kExpandedCornerRadius = 26;
     inline constexpr int kTopOffset = 10;
 

@@ -73,6 +73,45 @@ namespace aether::rendering
             layout.showControls = true;
             return layout;
         }
+
+        case core::IslandMode::IdlePanel:
+        {
+            // Expanded width, taller than Expanded: calendar on the left;
+            // time/date/battery, two sliders, and the 2×2 toggle chips in
+            // the right column. The existing grow/shrink transition applies
+            // unchanged (only the target size differs).
+            const float width = static_cast<float>(config::kExpandedCapsuleWidth);
+            const float height = static_cast<float>(config::kIdlePanelCapsuleHeight);
+            layout.capsule = MakeRect(0.0f, 0.0f, width, height);
+            layout.cornerRadius = static_cast<float>(config::kExpandedCornerRadius);
+
+            layout.idlePanelCalendar = MakeRect(18.0f, 12.0f, 172.0f, 176.0f);
+
+            // Symmetric slider rows: identical 24×24 icon boxes on the left,
+            // identical tracks on the right, centers 20 DIP apart and each
+            // icon box centered exactly on its track.
+            layout.volumeIcon = MakeRect(206.0f, 75.0f, 24.0f, 24.0f);
+            layout.brightnessIcon = MakeRect(206.0f, 95.0f, 24.0f, 24.0f);
+            layout.volumeSlider = MakeRect(238.0f, 85.0f, 84.0f, 4.0f);
+            layout.brightnessSlider = MakeRect(238.0f, 105.0f, 84.0f, 4.0f);
+
+            constexpr float chipWidth = 56.0f;
+            constexpr float chipHeight = 29.0f;
+            constexpr float firstChipX = 206.0f;
+            constexpr float firstChipY = 126.0f;
+            for (int index = 0; index < 4; ++index)
+            {
+                const float chipX =
+                    firstChipX + static_cast<float>(index % 2) * (chipWidth + 6.0f);
+                const float chipY =
+                    firstChipY + static_cast<float>(index / 2) * (chipHeight + 6.0f);
+                layout.quickToggles[index] =
+                    MakeRect(chipX, chipY, chipWidth, chipHeight);
+            }
+
+            layout.showIdlePanel = true;
+            return layout;
+        }
         }
 
         return layout;

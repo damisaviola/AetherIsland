@@ -12,22 +12,28 @@
 
 #include "core/AppConfig.h"
 #include "utils/Logger.h"
+#include "window/AnimationPump.h"
 
 namespace
 {
     constexpr UINT kTrayIconId = 1;
     constexpr UINT kTrayCallbackMessage = WM_APP + 1;
     constexpr UINT kMediaUpdatedMessage = WM_APP + 2;
+    constexpr UINT kAnimationTickMessage = WM_APP + 3;
+    constexpr UINT kDiscordStateMessage = WM_APP + 4;
+    constexpr UINT kQuickSettingsMessage = WM_APP + 5;
     constexpr UINT_PTR kProgressTimerId = 1;
-    constexpr UINT_PTR kAnimationTimerId = 2;
     constexpr UINT_PTR kClockTimerId = 3;
+    constexpr UINT_PTR kDiscordStateTimerId = 4;
     constexpr UINT kClockTimerIntervalMs = 1000;
-    constexpr UINT kAnimationTimerIntervalMs = 16;
-    constexpr ULONGLONG kModeTransitionMs = 300;
-    constexpr ULONGLONG kTrackTransitionMs = 220;
-    constexpr ULONGLONG kIconTransitionMs = 180;
-    constexpr ULONGLONG kHoverTransitionMs = 120;
-    constexpr ULONGLONG kWaveformFrameMs = 50;
+    constexpr UINT kDiscordStateIntervalMs = 1000;
+    constexpr UINT kDiscordIdleIntervalMs = 3000;
+    constexpr ULONGLONG kModeTransitionMs = 200;
+    constexpr ULONGLONG kModeFirstFrameLeadMs = 8;
+    constexpr ULONGLONG kTrackTransitionMs = 150;
+    constexpr ULONGLONG kIconTransitionMs = 130;
+    constexpr ULONGLONG kHoverTransitionMs = 80;
+    constexpr ULONGLONG kWaveformFrameMs = 33;
     constexpr UINT kTrayExitCommand = 1;
     constexpr UINT kPreviewIdleCommand = 2;
     constexpr UINT kPreviewCompactCommand = 3;
@@ -104,42 +110,6 @@ namespace
         return std::wstring(sourceAppId);
     }
 
-    void SendDiscordMuteShortcut()
-    {
-        INPUT inputs[6]{};
-        const auto key = [&inputs](std::size_t index, WORD virtualKey, bool keyUp) {
-            inputs[index].type = INPUT_KEYBOARD;
-            inputs[index].ki.wVk = virtualKey;
-            inputs[index].ki.dwFlags = keyUp ? KEYEVENTF_KEYUP : 0;
-        };
-
-        key(0, VK_CONTROL, false);
-        key(1, VK_SHIFT, false);
-        key(2, 'M', false);
-        key(3, 'M', true);
-        key(4, VK_SHIFT, true);
-        key(5, VK_CONTROL, true);
-        ::SendInput(static_cast<UINT>(std::size(inputs)), inputs, sizeof(INPUT));
-    }
-
-    void SendDiscordDeafenShortcut()
-    {
-        INPUT inputs[6]{};
-        const auto key = [&inputs](std::size_t index, WORD virtualKey, bool keyUp) {
-            inputs[index].type = INPUT_KEYBOARD;
-            inputs[index].ki.wVk = virtualKey;
-            inputs[index].ki.dwFlags = keyUp ? KEYEVENTF_KEYUP : 0;
-        };
-
-        key(0, VK_CONTROL, false);
-        key(1, VK_SHIFT, false);
-        key(2, 'D', false);
-        key(3, 'D', true);
-        key(4, VK_SHIFT, true);
-        key(5, VK_CONTROL, true);
-        ::SendInput(static_cast<UINT>(std::size(inputs)), inputs, sizeof(INPUT));
-    }
-
     aether::core::BatteryInfo QueryBatteryInfo()
     {
         SYSTEM_POWER_STATUS status{};
@@ -160,6 +130,14 @@ namespace
             info.charging = status.ACLineStatus == 1 &&
                 ((status.BatteryFlag & BATTERY_FLAG_CHARGING) != 0 ||
                     info.percent >= 100);
+            if (!info.charging &&
+                status.ACLineStatus != 1 &&
+                status.BatteryLifeTime != 0xFFFFFFFF &&
+                status.BatteryLifeTime > 0)
+            {
+                info.estimatedMinutes =
+                    static_cast<int>(status.BatteryLifeTime / 60);
+            }
         }
 
         return info;
@@ -274,18 +252,6 @@ namespace
         return value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value);
     }
 
-    float EaseInOutCubic(float value) noexcept
-    {
-        const float t = Clamp01(value);
-        if (t < 0.5f)
-        {
-            return 4.0f * t * t * t;
-        }
-
-        const float shifted = -2.0f * t + 2.0f;
-        return 1.0f - (shifted * shifted * shifted) / 2.0f;
-    }
-
     float EaseOutCubic(float value) noexcept
     {
         const float t = Clamp01(value);
@@ -371,6 +337,20 @@ namespace
         result.previousButton = blend(from.previousButton, to.previousButton, from.showControls, to.showControls, result.showControls);
         result.playPauseButton = blend(from.playPauseButton, to.playPauseButton, from.showControls, to.showControls, result.showControls);
         result.nextButton = blend(from.nextButton, to.nextButton, from.showControls, to.showControls, result.showControls);
+        result.idlePanelCalendar = blend(from.idlePanelCalendar, to.idlePanelCalendar, from.showIdlePanel, to.showIdlePanel, result.showIdlePanel);
+        result.volumeSlider = blend(from.volumeSlider, to.volumeSlider, from.showIdlePanel, to.showIdlePanel, result.showIdlePanel);
+        result.brightnessSlider = blend(from.brightnessSlider, to.brightnessSlider, from.showIdlePanel, to.showIdlePanel, result.showIdlePanel);
+        result.volumeIcon = blend(from.volumeIcon, to.volumeIcon, from.showIdlePanel, to.showIdlePanel, result.showIdlePanel);
+        result.brightnessIcon = blend(from.brightnessIcon, to.brightnessIcon, from.showIdlePanel, to.showIdlePanel, result.showIdlePanel);
+        for (int index = 0; index < 4; ++index)
+        {
+            result.quickToggles[index] = blend(
+                from.quickToggles[index],
+                to.quickToggles[index],
+                from.showIdlePanel,
+                to.showIdlePanel,
+                result.showIdlePanel);
+        }
         return result;
     }
 }
@@ -381,9 +361,11 @@ namespace aether::window
     {
         StopClockTimer();
         StopAnimationTimer();
+        animationPump_.Stop();
         StopProgressTimer();
         voiceService_.Stop();
         audioLevels_.Stop();
+        quickSettings_.Shutdown();
         mediaService_.Shutdown();
         RemoveTrayIcon();
 
@@ -449,6 +431,20 @@ namespace aether::window
             return false;
         }
 
+        if (!animationPump_.Start(hwnd_, kAnimationTickMessage))
+        {
+            utils::Logger::Instance().Error(
+                L"Failed to start the high-resolution animation timer.");
+        }
+
+        discordCallControl_.SetNotifyWindow(hwnd_, kDiscordStateMessage);
+
+        if (!quickSettings_.Initialize(hwnd_, kQuickSettingsMessage))
+        {
+            utils::Logger::Instance().Warning(
+                L"Quick settings integration is unavailable; the idle panel toggles may not respond.");
+        }
+
         if (!mediaService_.Initialize(hwnd_, kMediaUpdatedMessage))
         {
             utils::Logger::Instance().Warning(
@@ -477,6 +473,7 @@ namespace aether::window
 
         UpdateProgressTimer();
         UpdateClockTimer();
+        UpdateCallStateTimer();
 
         ::ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
         ::SetWindowPos(
@@ -576,9 +573,12 @@ namespace aether::window
         case WM_DESTROY:
             StopClockTimer();
             StopAnimationTimer();
+            animationPump_.Stop();
             StopProgressTimer();
+            StopCallStateTimer();
             voiceService_.Stop();
             audioLevels_.Stop();
+            quickSettings_.Shutdown();
             mediaService_.Shutdown();
             RemoveTrayIcon();
             ::PostQuitMessage(0);
@@ -640,6 +640,48 @@ namespace aether::window
                         L"Failed to update the island while scrubbing.");
                 }
             }
+
+            if (mode_ == core::IslandMode::IdlePanel &&
+                !modeTransitionActive_ &&
+                ::PtInRect(&capsuleRect_, clientPoint) != FALSE)
+            {
+                // Clicking the speaker icon toggles mute; clicking or
+                // pressing on a track starts a captured drag.
+                if (::PtInRect(&volumeIconRect_, clientPoint) != FALSE)
+                {
+                    if (quickSettings_.ToggleMute() && !UpdateIsland())
+                    {
+                        utils::Logger::Instance().Error(
+                            L"Failed to update the idle panel after mute toggle.");
+                    }
+                    return 0;
+                }
+
+                RECT volumeHit = volumeSliderRect_;
+                ::InflateRect(&volumeHit, 4, 10);
+                RECT brightnessHit = brightnessSliderRect_;
+                ::InflateRect(&brightnessHit, 4, 10);
+
+                if (::PtInRect(&volumeHit, clientPoint) != FALSE)
+                {
+                    draggingVolume_ = true;
+                    dragVolumePercent_ = -1;
+                    hoveredSlider_ = 0;
+                    ::SetCapture(window);
+                    ApplySliderDrag(clientPoint, true);
+                    return 0;
+                }
+
+                if (::PtInRect(&brightnessHit, clientPoint) != FALSE)
+                {
+                    draggingBrightness_ = true;
+                    dragBrightnessPercent_ = -1;
+                    hoveredSlider_ = 1;
+                    ::SetCapture(window);
+                    ApplySliderDrag(clientPoint, false);
+                    return 0;
+                }
+            }
             return 0;
         }
 
@@ -661,6 +703,25 @@ namespace aether::window
                     utils::Logger::Instance().Error(
                         L"Failed to update the island after scrubbing.");
                 }
+                return 0;
+            }
+
+            if (draggingVolume_ || draggingBrightness_)
+            {
+                const bool volume = draggingVolume_;
+                ApplySliderDrag(clientPoint, volume);
+                draggingVolume_ = false;
+                draggingBrightness_ = false;
+                ::ReleaseCapture();
+
+                // Apply the final brightness immediately and read both
+                // sliders back from the system (authoritative sync).
+                if (!volume)
+                {
+                    quickSettings_.SetBrightness(
+                        quickSettings_.State().brightness, true);
+                }
+                quickSettings_.RequestRefresh();
                 return 0;
             }
 
@@ -686,7 +747,99 @@ namespace aether::window
                 return 0;
             }
 
+            if (draggingVolume_)
+            {
+                ApplySliderDrag(clientPoint, true);
+                return 0;
+            }
+
+            if (draggingBrightness_)
+            {
+                ApplySliderDrag(clientPoint, false);
+                return 0;
+            }
+
             const bool inside = ::PtInRect(&capsuleRect_, clientPoint) != FALSE;
+
+            core::IslandControl nextControl = core::IslandControl::None;
+            if (inside && mode_ == core::IslandMode::Expanded)
+            {
+                if (isCallSession_)
+                {
+                    if (::PtInRect(&previousButtonRect_, clientPoint) != FALSE)
+                    {
+                        nextControl = core::IslandControl::Microphone;
+                    }
+                    else if (::PtInRect(&playPauseButtonRect_, clientPoint) != FALSE)
+                    {
+                        nextControl = core::IslandControl::Deafen;
+                    }
+                    else if (::PtInRect(&nextButtonRect_, clientPoint) != FALSE)
+                    {
+                        nextControl = core::IslandControl::Hangup;
+                    }
+                }
+                else
+                {
+                    if (::PtInRect(&previousButtonRect_, clientPoint) != FALSE)
+                    {
+                        nextControl = core::IslandControl::Previous;
+                    }
+                    else if (::PtInRect(&playPauseButtonRect_, clientPoint) != FALSE)
+                    {
+                        nextControl = core::IslandControl::PlayPause;
+                    }
+                    else if (::PtInRect(&nextButtonRect_, clientPoint) != FALSE)
+                    {
+                        nextControl = core::IslandControl::Next;
+                    }
+                }
+            }
+
+            if (nextControl != hoveredControl_)
+            {
+                hoveredControl_ = nextControl;
+                if (!UpdateIsland())
+                {
+                    utils::Logger::Instance().Error(
+                        L"Failed to update the island after a hover change.");
+                }
+            }
+
+            if (mode_ == core::IslandMode::IdlePanel)
+            {
+                const int nextToggle = inside ? QuickToggleIndexAt(clientPoint) : -1;
+
+                int nextSlider = -1;
+                if (inside)
+                {
+                    RECT volumeHit = volumeSliderRect_;
+                    ::InflateRect(&volumeHit, 4, 10);
+                    RECT brightnessHit = brightnessSliderRect_;
+                    ::InflateRect(&brightnessHit, 4, 10);
+                    if (::PtInRect(&volumeIconRect_, clientPoint) != FALSE ||
+                        ::PtInRect(&volumeHit, clientPoint) != FALSE)
+                    {
+                        nextSlider = 0;
+                    }
+                    else if (::PtInRect(&brightnessHit, clientPoint) != FALSE)
+                    {
+                        nextSlider = 1;
+                    }
+                }
+
+                if (nextToggle != hoveredToggle_ || nextSlider != hoveredSlider_)
+                {
+                    hoveredToggle_ = nextToggle;
+                    hoveredSlider_ = nextSlider;
+                    if (!UpdateIsland())
+                    {
+                        utils::Logger::Instance().Error(
+                            L"Failed to update the idle panel after a hover change.");
+                    }
+                }
+            }
+
             if (inside && !hovered_)
             {
                 hovered_ = true;
@@ -707,10 +860,43 @@ namespace aether::window
 
         case WM_MOUSELEAVE:
             hovered_ = false;
+            if (hoveredToggle_ != -1 || hoveredSlider_ != -1)
+            {
+                hoveredToggle_ = -1;
+                hoveredSlider_ = -1;
+                if (!UpdateIsland())
+                {
+                    utils::Logger::Instance().Error(
+                        L"Failed to update the idle panel after clearing hover.");
+                }
+            }
+            if (hoveredControl_ != core::IslandControl::None)
+            {
+                hoveredControl_ = core::IslandControl::None;
+                if (!UpdateIsland())
+                {
+                    utils::Logger::Instance().Error(
+                        L"Failed to update the island after clearing hover.");
+                }
+            }
             UpdateAnimationTimer();
             return 0;
 
         case WM_CAPTURECHANGED:
+            if (draggingVolume_ || draggingBrightness_)
+            {
+                const bool volume = draggingVolume_;
+                draggingVolume_ = false;
+                draggingBrightness_ = false;
+                if (!volume)
+                {
+                    quickSettings_.SetBrightness(
+                        quickSettings_.State().brightness, true);
+                }
+                quickSettings_.RequestRefresh();
+                return 0;
+            }
+
             if (scrubbing_)
             {
                 scrubbing_ = false;
@@ -742,6 +928,11 @@ namespace aether::window
             {
                 utils::Logger::Instance().Error(L"Failed to update the island after a work-area change.");
             }
+            if (mode_ == core::IslandMode::IdlePanel)
+            {
+                // Theme changes (ours or the system's) must reflect at once.
+                quickSettings_.RequestRefresh();
+            }
             return 0;
 
         case WM_COMMAND:
@@ -755,15 +946,19 @@ namespace aether::window
                 return 0;
             }
 
-            if (wParam == kAnimationTimerId)
-            {
-                OnAnimationTimer();
-                return 0;
-            }
-
             if (wParam == kClockTimerId)
             {
                 lastClockMinute_ = CurrentClockMinute();
+                if (mode_ == core::IslandMode::IdlePanel)
+                {
+                    // Brightness has no change event we can subscribe to, so
+                    // while the panel is open re-read the system state once
+                    // a second (radios await asynchronously; the volume and
+                    // brightness reads are quick local calls). External
+                    // changes (FN keys, Windows slider) then sync into the
+                    // panel within a second instead of going stale.
+                    quickSettings_.RequestRefresh();
+                }
                 if (!UpdateIsland())
                 {
                     utils::Logger::Instance().Error(
@@ -772,7 +967,102 @@ namespace aether::window
                 UpdateClockTimer();
                 return 0;
             }
+
+            if (wParam == kDiscordStateTimerId)
+            {
+                // UI Automation runs on the controller's worker thread; the
+                // result comes back through kDiscordStateMessage.
+                discordCallControl_.RequestRefresh();
+                return 0;
+            }
             return ::DefWindowProcW(window, message, wParam, lParam);
+
+        case kAnimationTickMessage:
+            OnAnimationTimer();
+            return 0;
+
+        case kDiscordStateMessage:
+        {
+            const media::DiscordVoiceState state = discordCallControl_.State();
+            if (!state.valid)
+            {
+                return 0;
+            }
+
+            bool changed = false;
+            if (state.connected)
+            {
+                discordDisconnectMisses_ = 0;
+                if (!uiaDiscordCall_)
+                {
+                    uiaDiscordCall_ = true;
+                    uiaDiscordCallSinceTick_ = ::GetTickCount64();
+                    changed = true;
+                    utils::Logger::Instance().Info(
+                        L"Discord voice call detected through UI Automation.");
+                }
+
+                if (isCallSession_ &&
+                    currentVoice_.appDisplayName == L"Discord")
+                {
+                    // Deafening forces the microphone off in Discord; treat
+                    // that as muted even if its Mute button updates a beat
+                    // later.
+                    const bool muted = state.muted || state.deafened;
+                    if (callMicMuted_ != muted ||
+                        callDeafened_ != state.deafened)
+                    {
+                        callMicMuted_ = muted;
+                        callDeafened_ = state.deafened;
+                        changed = true;
+                    }
+                }
+            }
+            else if (uiaDiscordCall_)
+            {
+                // Chromium briefly rebuilds the voice panel on some updates;
+                // require two consecutive misses before dropping the call.
+                if (++discordDisconnectMisses_ >= 2)
+                {
+                    uiaDiscordCall_ = false;
+                    discordDisconnectMisses_ = 0;
+                    changed = true;
+                    utils::Logger::Instance().Info(
+                        L"Discord voice call ended (detected through UI "
+                        L"Automation).");
+                }
+            }
+
+            if (changed)
+            {
+                ApplyMediaSnapshot();
+                if (!UpdateIsland())
+                {
+                    utils::Logger::Instance().Error(
+                        L"Failed to update the island after a Discord state "
+                        L"change.");
+                }
+
+                UpdateProgressTimer();
+                UpdateClockTimer();
+                UpdateCallStateTimer();
+            }
+            return 0;
+        }
+
+        case kQuickSettingsMessage:
+        {
+            // A radio changed (possibly outside the island). Re-read the
+            // authoritative states asynchronously; the completion posts
+            // again only if something actually changed.
+            quickSettings_.RequestRefresh();
+            if (mode_ == core::IslandMode::IdlePanel && !UpdateIsland())
+            {
+                utils::Logger::Instance().Error(
+                    L"Failed to refresh the idle panel after a quick-settings change.");
+            }
+            return 0;
+        }
 
         case kMediaUpdatedMessage:
             HandleMediaUpdate();
@@ -913,7 +1203,7 @@ namespace aether::window
         const int surfaceX = islandX - surfaceMarginPx;
         const int surfaceY = islandY - surfaceMarginPx;
 
-        if (!surface_.Present(hwnd_, surfaceX, surfaceY))
+        if (!surface_.Present(hwnd_, surfaceX, surfaceY, surfaceWidth, surfaceHeight))
         {
             LogLastError(L"UpdateLayeredWindow failed.");
             return false;
@@ -930,12 +1220,34 @@ namespace aether::window
         SetRectEmpty(&playPauseButtonRect_);
         SetRectEmpty(&nextButtonRect_);
         SetRectEmpty(&progressTrackRect_);
+        for (RECT& toggleRect : quickToggleRects_)
+        {
+            SetRectEmpty(&toggleRect);
+        }
+        SetRectEmpty(&volumeSliderRect_);
+        SetRectEmpty(&brightnessSliderRect_);
+        SetRectEmpty(&volumeIconRect_);
 
         if (mode_ == core::IslandMode::Expanded)
         {
             previousButtonRect_ = ToClientRect(layout_.previousButton, dpi, surfaceMarginPx);
             playPauseButtonRect_ = ToClientRect(layout_.playPauseButton, dpi, surfaceMarginPx);
             nextButtonRect_ = ToClientRect(layout_.nextButton, dpi, surfaceMarginPx);
+        }
+
+        if (mode_ == core::IslandMode::IdlePanel)
+        {
+            for (int index = 0; index < 4; ++index)
+            {
+                quickToggleRects_[index] =
+                    ToClientRect(layout_.quickToggles[index], dpi, surfaceMarginPx);
+            }
+            volumeSliderRect_ =
+                ToClientRect(layout_.volumeSlider, dpi, surfaceMarginPx);
+            brightnessSliderRect_ =
+                ToClientRect(layout_.brightnessSlider, dpi, surfaceMarginPx);
+            volumeIconRect_ =
+                ToClientRect(layout_.volumeIcon, dpi, surfaceMarginPx);
         }
 
         if (renderLayout.showProgress)
@@ -1001,7 +1313,24 @@ namespace aether::window
         transitionFrom_ = CurrentLayout(now);
         transitionTo_ = rendering::ComputeIslandLayout(target);
         mode_ = target;
-        modeTransitionStart_ = now;
+        if (target != core::IslandMode::Expanded)
+        {
+            hoveredControl_ = core::IslandControl::None;
+        }
+        if (target != core::IslandMode::IdlePanel)
+        {
+            hoveredToggle_ = -1;
+            hoveredSlider_ = -1;
+            draggingVolume_ = false;
+            draggingBrightness_ = false;
+        }
+        else
+        {
+            // Fresh toggle states for the first panel frame; the readback
+            // posts kQuickSettingsMessage if anything changed meanwhile.
+            quickSettings_.RequestRefresh();
+        }
+        modeTransitionStart_ = now - kModeFirstFrameLeadMs;
         modeTransitionActive_ = true;
         UpdateAnimationTimer();
     }
@@ -1019,7 +1348,7 @@ namespace aether::window
             return transitionTo_;
         }
 
-        const float progress = EaseInOutCubic(
+        const float progress = EaseOutCubic(
             static_cast<float>(elapsed) / static_cast<float>(kModeTransitionMs));
         return LerpLayout(transitionFrom_, transitionTo_, progress);
     }
@@ -1032,15 +1361,35 @@ namespace aether::window
         params.callMode = isCallSession_;
         params.callMuted = callMicMuted_;
         params.callDeafened = callDeafened_;
+        params.hoveredControl = hoveredControl_;
+        params.idlePanelHoveredToggle = hoveredToggle_;
+        params.idlePanelHoveredSlider = hoveredSlider_;
+        {
+            const system::QuickSettingsState quick = quickSettings_.State();
+            params.wifiAvailable = quick.wifiAvailable;
+            params.wifiOn = quick.wifiOn;
+            params.bluetoothAvailable = quick.bluetoothAvailable;
+            params.bluetoothOn = quick.bluetoothOn;
+            params.airplaneAvailable = quick.airplaneAvailable;
+            params.airplaneOn = quick.airplaneOn;
+            params.darkTheme = quick.darkTheme;
+            params.volume = quick.volume;
+            params.volumeAvailable = quick.volumeAvailable;
+            params.volumeMuted = quick.volumeMuted;
+            params.brightness = quick.brightness;
+            params.brightnessAvailable = quick.brightnessAvailable;
+        }
 
         if (modeTransitionActive_)
         {
             const ULONGLONG elapsed = now - modeTransitionStart_;
             if (elapsed < kModeTransitionMs)
             {
-                const float eased = EaseInOutCubic(
+                const float eased = EaseOutCubic(
                     static_cast<float>(elapsed) / static_cast<float>(kModeTransitionMs));
-                params.contentOpacity = 0.35f + 0.65f * eased;
+                // Start mostly visible so the first frame already responds;
+                // a slow opacity ramp reads as input lag.
+                params.contentOpacity = 0.6f + 0.4f * eased;
             }
         }
 
@@ -1125,36 +1474,24 @@ namespace aether::window
             return;
         }
 
+        animationTimerActive_ = needed;
+        animationPump_.SetActive(needed);
         if (needed)
         {
-            if (::SetTimer(hwnd_, kAnimationTimerId, kAnimationTimerIntervalMs, nullptr) == 0)
-            {
-                LogLastError(L"SetTimer failed for the animation timer.");
-                return;
-            }
-
-            animationTimerActive_ = true;
             lastAnimationTick_ = ::GetTickCount64();
-        }
-        else
-        {
-            ::KillTimer(hwnd_, kAnimationTimerId);
-            animationTimerActive_ = false;
         }
     }
 
     void WindowManager::StopAnimationTimer()
     {
-        if (animationTimerActive_ && hwnd_ != nullptr)
-        {
-            ::KillTimer(hwnd_, kAnimationTimerId);
-        }
-
+        animationPump_.SetActive(false);
         animationTimerActive_ = false;
     }
 
     void WindowManager::OnAnimationTimer()
     {
+        animationPump_.NotifyTickHandled();
+
         const ULONGLONG now = ::GetTickCount64();
         ULONGLONG elapsed = lastAnimationTick_ == 0 ? 16 : now - lastAnimationTick_;
         lastAnimationTick_ = now;
@@ -1250,8 +1587,24 @@ namespace aether::window
 
         if (mode_ == core::IslandMode::Idle)
         {
-            // Pressing the idle island never opens media by itself; media
-            // appears only while something is actually playing.
+            // Clicking the idle pill opens its detail panel (calendar,
+            // battery estimate, quick toggles). Media still only appears
+            // on its own while something is actually playing.
+            SetMode(core::IslandMode::IdlePanel);
+            return;
+        }
+
+        if (mode_ == core::IslandMode::IdlePanel)
+        {
+            const int toggle = QuickToggleIndexAt(clientPoint);
+            if (toggle >= 0)
+            {
+                HandleQuickToggleClick(toggle);
+                return;
+            }
+
+            // Clicking panel chrome closes it back to the idle pill.
+            SetMode(core::IslandMode::Idle);
             return;
         }
 
@@ -1274,20 +1627,17 @@ namespace aether::window
             {
                 if (currentVoice_.appDisplayName == L"Discord")
                 {
-                    SendDiscordDeafenShortcut();
-                    callDeafened_ = !callDeafened_;
-                    if (callDeafened_)
+                    if (discordCallControl_.RequestToggleDeafen())
                     {
-                        // Deafening also silences the microphone in Discord.
-                        callMicMuted_ = true;
+                        utils::Logger::Instance().Info(
+                            L"Deafen control clicked. Asking UI Automation to "
+                            L"toggle Discord's Deafen button.");
                     }
-
-                    utils::Logger::Instance().Info(
-                        L"Deafen shortcut sent to Discord (Ctrl+Shift+D).");
-                    if (!UpdateIsland())
+                    else
                     {
-                        utils::Logger::Instance().Error(
-                            L"Failed to update the island after deafen toggle.");
+                        utils::Logger::Instance().Warning(
+                            L"Discord deafen request ignored because a previous "
+                            L"request is still running.");
                     }
                 }
                 else
@@ -1316,14 +1666,17 @@ namespace aether::window
             {
                 if (currentVoice_.appDisplayName == L"Discord")
                 {
-                    SendDiscordMuteShortcut();
-                    callMicMuted_ = !callMicMuted_;
-                    utils::Logger::Instance().Info(
-                        L"Microphone shortcut sent to Discord (Ctrl+Shift+M).");
-                    if (!UpdateIsland())
+                    if (discordCallControl_.RequestToggleMute())
                     {
-                        utils::Logger::Instance().Error(
-                            L"Failed to update the island after microphone toggle.");
+                        utils::Logger::Instance().Info(
+                            L"Microphone control clicked. Asking UI Automation "
+                            L"to toggle Discord's Mute button.");
+                    }
+                    else
+                    {
+                        utils::Logger::Instance().Warning(
+                            L"Discord microphone request ignored because a "
+                            L"previous request is still running.");
                     }
                 }
                 else
@@ -1357,8 +1710,26 @@ namespace aether::window
         {
             if (syntheticCall_)
             {
-                utils::Logger::Instance().Warning(
-                    L"Ending the detected voice call from the island is not supported.");
+                if (currentVoice_.appDisplayName == L"Discord")
+                {
+                    if (discordCallControl_.RequestEndCall())
+                    {
+                        utils::Logger::Instance().Info(
+                            L"End-call control clicked. Asking UI Automation to "
+                            L"press Discord's Disconnect button.");
+                    }
+                    else
+                    {
+                        utils::Logger::Instance().Warning(
+                            L"Discord end-call request ignored because a "
+                            L"previous request is still running.");
+                    }
+                }
+                else
+                {
+                    utils::Logger::Instance().Warning(
+                        L"Ending this detected voice call is not supported.");
+                }
             }
             else if (isCallSession_)
             {
@@ -1376,6 +1747,118 @@ namespace aether::window
         }
 
         SetMode(core::IslandMode::Compact);
+    }
+
+    int WindowManager::QuickToggleIndexAt(POINT clientPoint) const noexcept
+    {
+        for (int index = 0; index < 4; ++index)
+        {
+            if (::PtInRect(&quickToggleRects_[index], clientPoint) != FALSE)
+            {
+                return index;
+            }
+        }
+
+        return -1;
+    }
+
+    void WindowManager::HandleQuickToggleClick(int index)
+    {
+        bool accepted = false;
+        const wchar_t* action = L"";
+        switch (index)
+        {
+        case 0:
+            accepted = quickSettings_.ToggleWifi();
+            action = L"Wi-Fi toggle requested.";
+            break;
+        case 1:
+            accepted = quickSettings_.ToggleBluetooth();
+            action = L"Bluetooth toggle requested.";
+            break;
+        case 2:
+            accepted = quickSettings_.ToggleAirplane();
+            action = L"Airplane mode toggle requested.";
+            break;
+        default:
+            accepted = quickSettings_.ToggleDarkTheme();
+            action = L"Dark theme toggle requested.";
+            break;
+        }
+
+        utils::Logger::Instance().Info(
+            accepted
+                ? std::wstring(action)
+                : L"Quick toggle ignored (radio unavailable or busy).");
+
+        // Dark theme applies synchronously, so refresh the panel at once;
+        // radios follow asynchronously through kQuickSettingsMessage.
+        if (accepted && index == 3 && !UpdateIsland())
+        {
+            utils::Logger::Instance().Error(
+                L"Failed to update the idle panel after the theme toggle.");
+        }
+    }
+
+    float WindowManager::SliderFractionForPoint(
+        POINT clientPoint, const RECT& trackRect) const noexcept
+    {
+        const float width = static_cast<float>(trackRect.right - trackRect.left);
+        if (width <= 0.0f)
+        {
+            return 0.0f;
+        }
+
+        const float fraction =
+            static_cast<float>(clientPoint.x - trackRect.left) / width;
+        return std::clamp(fraction, 0.0f, 1.0f);
+    }
+
+    void WindowManager::ApplySliderDrag(POINT clientPoint, bool volume)
+    {
+        // Quantized to whole percents: the visual fill is already smooth at
+        // that resolution, and hardware writes stay bounded during a drag.
+        const int percent = static_cast<int>(std::lround(
+            SliderFractionForPoint(
+                clientPoint,
+                volume ? volumeSliderRect_ : brightnessSliderRect_) *
+            100.0f));
+
+        if (volume)
+        {
+            if (percent != dragVolumePercent_)
+            {
+                const bool firstApply = dragVolumePercent_ == -1;
+                dragVolumePercent_ = percent;
+                const bool applied =
+                    quickSettings_.SetVolume(static_cast<float>(percent) / 100.0f);
+                if (firstApply)
+                {
+                    utils::Logger::Instance().Info(
+                        L"Volume drag started at " +
+                        std::to_wstring(percent) + L"% (applied=" +
+                        std::wstring(applied ? L"1" : L"0") + L").");
+                }
+            }
+        }
+        else if (percent != dragBrightnessPercent_)
+        {
+            const bool firstApply = dragBrightnessPercent_ == -1;
+            dragBrightnessPercent_ = percent;
+            const bool applied = quickSettings_.SetBrightness(percent, false);
+            if (firstApply)
+            {
+                utils::Logger::Instance().Info(
+                    L"Brightness drag started at " +
+                    std::to_wstring(percent) + L"% (applied=" +
+                    std::wstring(applied ? L"1" : L"0") + L").");
+            }
+        }
+
+        if (!UpdateIsland())
+        {
+            utils::Logger::Instance().Error(L"Failed to update the idle panel slider.");
+        }
     }
 
     bool WindowManager::IsPointInProgressTrack(POINT clientPoint) const
@@ -1419,13 +1902,37 @@ namespace aether::window
 
         UpdateProgressTimer();
         UpdateClockTimer();
+        UpdateCallStateTimer();
     }
 
     bool WindowManager::ApplyMediaSnapshot()
     {
         const ULONGLONG now = ::GetTickCount64();
         const media::MediaSnapshot snapshot = mediaService_.Snapshot();
-        currentVoice_ = voiceService_.Snapshot();
+        const media::VoiceCallInfo detectedVoice = voiceService_.Snapshot();
+        if (detectedVoice.active)
+        {
+            currentVoice_ = detectedVoice;
+        }
+        else if (uiaDiscordCall_)
+        {
+            // Discord's accessibility tree reports the live voice connection
+            // even when no audio is flowing, so the island can stay on the call
+            // UI through silent stretches.
+            if (!currentVoice_.active ||
+                currentVoice_.appDisplayName != L"Discord")
+            {
+                currentVoice_.active = true;
+                currentVoice_.appDisplayName = L"Discord";
+                currentVoice_.title.clear();
+                currentVoice_.sinceTick = uiaDiscordCallSinceTick_;
+            }
+        }
+        else
+        {
+            currentVoice_ = detectedVoice;
+        }
+
         syntheticCall_ = currentVoice_.active;
         const bool mediaChanged = !(media_ == snapshot.state);
         const bool sessionChanged = hasMediaSession_ != snapshot.hasSession;
@@ -1447,7 +1954,32 @@ namespace aether::window
         artwork_ = snapshot.artwork;
         sourceAppId_ = snapshot.sourceAppId;
         hasMediaSession_ = snapshot.hasSession;
+        const bool wasCallSession = isCallSession_;
         isCallSession_ = (snapshot.hasSession && snapshot.isCall) || syntheticCall_;
+        const bool callSessionChanged = wasCallSession != isCallSession_;
+        if (callSessionChanged)
+        {
+            // Button meanings change between media and call layouts; drop any
+            // stale hover label so it cannot name the wrong action.
+            hoveredControl_ = core::IslandControl::None;
+
+            if (isCallSession_)
+            {
+                // Seed mute/deafen from Discord's last UI Automation read so
+                // the first call frame already matches the client instead of
+                // waiting for the next polling refresh.
+                const media::DiscordVoiceState discordState =
+                    discordCallControl_.State();
+                if (discordState.valid &&
+                    discordState.connected &&
+                    currentVoice_.appDisplayName == L"Discord")
+                {
+                    callMicMuted_ =
+                        discordState.muted || discordState.deafened;
+                    callDeafened_ = discordState.deafened;
+                }
+            }
+        }
         if (!isCallSession_)
         {
             callMicMuted_ = false;
@@ -1458,10 +1990,15 @@ namespace aether::window
         if (!mediaActive)
         {
             // Nothing is actively playing (no session, paused, or stopped):
-            // the island returns to the idle clock.
-            nextMode = core::IslandMode::Idle;
+            // the island returns to the idle clock. An open idle panel is
+            // the exception — it stays until the user closes it or media
+            // starts playing.
+            nextMode = mode_ == core::IslandMode::IdlePanel
+                ? core::IslandMode::IdlePanel
+                : core::IslandMode::Idle;
         }
-        else if (mode_ == core::IslandMode::Idle)
+        else if (mode_ == core::IslandMode::Idle ||
+            mode_ == core::IslandMode::IdlePanel)
         {
             nextMode = core::IslandMode::Compact;
         }
@@ -1473,14 +2010,14 @@ namespace aether::window
         }
         else
         {
-            if (trackChanged)
+            if (trackChanged && mode_ != core::IslandMode::IdlePanel)
             {
                 trackTransitionActive_ = true;
                 trackTransitionStart_ = now;
                 UpdateAnimationTimer();
             }
 
-            if (playingChanged)
+            if (playingChanged && mode_ != core::IslandMode::IdlePanel)
             {
                 iconTransitionActive_ = true;
                 iconTransitionStart_ = now;
@@ -1489,7 +2026,7 @@ namespace aether::window
         }
 
         return mediaChanged || sessionChanged || modeChanged || artworkChanged ||
-            trackChanged || playingChanged;
+            trackChanged || playingChanged || callSessionChanged;
     }
 
     void WindowManager::UpdateProgressTimer()
@@ -1545,7 +2082,9 @@ namespace aether::window
         }
 
         const bool needed =
-            mode_ == core::IslandMode::Idle && !modeTransitionActive_;
+            (mode_ == core::IslandMode::Idle ||
+                mode_ == core::IslandMode::IdlePanel) &&
+            !modeTransitionActive_;
 
         if (needed == clockTimerActive_)
         {
@@ -1578,6 +2117,60 @@ namespace aether::window
         }
 
         clockTimerActive_ = false;
+    }
+
+    void WindowManager::UpdateCallStateTimer()
+    {
+        if (hwnd_ == nullptr || ::IsWindow(hwnd_) == FALSE)
+        {
+            return;
+        }
+
+        const bool callActive =
+            syntheticCall_ && currentVoice_.appDisplayName == L"Discord";
+        const UINT interval = callActive
+            ? kDiscordStateIntervalMs
+            : kDiscordIdleIntervalMs;
+
+        if (callStateTimerActive_ && callStateIntervalMs_ == interval)
+        {
+            return;
+        }
+
+        if (callStateTimerActive_)
+        {
+            ::KillTimer(hwnd_, kDiscordStateTimerId);
+            callStateTimerActive_ = false;
+        }
+
+        if (::SetTimer(
+                hwnd_,
+                kDiscordStateTimerId,
+                interval,
+                nullptr) == 0)
+        {
+            LogLastError(L"SetTimer failed for the Discord state timer.");
+            return;
+        }
+
+        callStateTimerActive_ = true;
+        callStateIntervalMs_ = interval;
+
+        // Read Discord's authoritative call state right away instead of
+        // waiting for the first polling tick. This also discovers a silent
+        // call that produces no audio session to detect.
+        discordCallControl_.RequestRefresh();
+    }
+
+    void WindowManager::StopCallStateTimer()
+    {
+        if (callStateTimerActive_ && hwnd_ != nullptr)
+        {
+            ::KillTimer(hwnd_, kDiscordStateTimerId);
+        }
+
+        callStateTimerActive_ = false;
+        callStateIntervalMs_ = 0;
     }
 
     HMONITOR WindowManager::SelectTargetMonitor() const

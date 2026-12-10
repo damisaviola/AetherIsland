@@ -2,6 +2,8 @@
 
 #include <windows.h>
 
+#include <algorithm>
+
 namespace aether::rendering
 {
     LayeredSurface::~LayeredSurface()
@@ -16,11 +18,16 @@ namespace aether::rendering
             return false;
         }
 
-        if (memoryDc_ != nullptr && width == width_ && height == height_)
+        // Grow-only: transitions shrink and grow the capsule every frame, so
+        // reallocating the DIB (and its DC) each time would stutter the
+        // animation. Keep the largest size seen and present sub-rects of it.
+        if (memoryDc_ != nullptr && width <= width_ && height <= height_)
         {
             return true;
         }
 
+        width = std::max(width, width_);
+        height = std::max(height, height_);
         Release();
 
         BITMAPINFO bitmapInfo{};
@@ -80,9 +87,10 @@ namespace aether::rendering
         return true;
     }
 
-    bool LayeredSurface::Present(HWND window, int x, int y) const
+    bool LayeredSurface::Present(HWND window, int x, int y, int width, int height) const
     {
-        if (window == nullptr || memoryDc_ == nullptr || width_ <= 0 || height_ <= 0)
+        if (window == nullptr || memoryDc_ == nullptr ||
+            width <= 0 || height <= 0 || width > width_ || height > height_)
         {
             return false;
         }
@@ -95,7 +103,7 @@ namespace aether::rendering
 
         POINT sourcePoint{ 0, 0 };
         POINT destinationPoint{ x, y };
-        SIZE surfaceSize{ width_, height_ };
+        SIZE surfaceSize{ width, height };
         BLENDFUNCTION blend{
             AC_SRC_OVER,
             0,

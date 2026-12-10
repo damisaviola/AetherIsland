@@ -275,7 +275,62 @@ Aplikasi Win32 kosong yang buildable dan runnable. Belum ada Dynamic Island.
   plugged-in 100% yang bit charging-nya dilepas Windows), breathing
   lambat saat discharging, kedip merah saat ≤20%, dan titik dua jam
   berdenyut; render dibatasi 20 fps saat charging dan 10 fps saat
-  discharging melalui timer animasi yang sama.
+  discharging melalui timer animasi yang sama. Ikon jam minimalis
+  (lingkaran + jarum jam/menit yang mengikuti waktu lokal) ditambahkan di
+  kiri teks HH:MM; ikon + waktu digambar sebagai satu klaster terpusat
+  dengan ring yang berdenyut halus, tanpa mengubah ukuran pill idle.
+  Jarum digambar kontinu: detik (termasuk milidetik) dilipat ke posisi
+  jarum menit dan jam, sehingga keduanya merayap di antara tanda menit/jam
+  alih-alih melompat per menit; dial kemudian diperbesar (radius 8 DIP,
+  jarum menit 0,80×radius dan jarum jam 0,55×radius) supaya kedua jarum
+  terbaca jelas dan tidak menyatu dengan titik tengah di ukuran pill.
+- Panel idle (setelah Phase 8): klik pill idle membuka mode `IdlePanel`
+  seukuran Expanded — kalender mini bulan berjalan (hari pertama dari
+  locale pengguna, hari ini di-highlight), jam/tanggal, persen baterai +
+  status charging atau estimasi sisa waktu (`BatteryLifeTime`), dan empat
+  chip toggle cepat: Wi-Fi, Bluetooth, Airplane, Dark theme.
+  `QuickSettingsService` (`src/system/`) menjalankan enumerasi dan toggle
+  radio WinRT sebagai coroutine `fire_and_forget` di STA thread UI (tidak
+  pernah memblokir input/animasi), subscribe `RadioStateChanged` per radio,
+  dan selalu membaca state otoritatif kembali setelah toggle — airplane
+  mode adalah state gabungan (semua radio Wi-Fi/Bluetooth/mobile-broadband
+  mati) karena API Radios tidak memiliki radio pesawat fisik. Dark
+  theme memakai registry `Themes\Personalize` + broadcast
+  `WM_SETTINGCHANGE`. Panel yang sudah tenang tidak menjalankan animation
+  pump (hanya redraw timer jam 1 dtk seperti pill idle), dan transisi
+  pembuka/penutup memakai jalur 200 ms yang sama dengan mode lain. Ikon
+  chip diambil dari library glyph font Windows (Segoe Fluent Icons,
+  fallback Segoe MDL2 Assets: Wi-Fi U+E701, Bluetooth U+E702, Airplane
+  U+E709, Moon U+E708 — kode diverifikasi terhadap font yang terpasang),
+  bukan gambar vektor manual, supaya bentuknya persis seperti di Quick
+  Settings Windows. Label teks chip kemudian dihapus atas permintaan
+  pengguna (ikon-saja, terpusat, sedikit diperbesar).
+- Slider volume & brightness (setelah Phase 8): panel dipertinggi ke
+  200 DIP agar dua slider ikon (speaker U+E767, matahari U+E706) muat di
+  kolom kanan di atas chip. Volume memakai WASAPI
+  `IAudioEndpointVolume` (+ callback perubahan eksternal); brightness
+  memakai WMI `root\WMI` (`WmiMonitorBrightness` untuk baca,
+  `WmiMonitorBrightnessMethods.WmiSetBrightness` untuk tulis — bahasa
+  query yang benar adalah `"WQL"`). Drag mouse meng-kuantisasi nilai ke
+  persen bulat dan brightness di-throttle 40 ms per tulis hardware
+  (final di-apply saat lepas), sehingga fill mengikuti pointer tanpa lag
+  sementara panggilan sistem yang mahal dibatasi. Klik ikon speaker
+  men-toggle mute. Perbaikan penting: toggle Airplane semula mengirim
+  daya radio yang terbalik (mengirim On saat seharusnya Off) dan hanya
+  men-driver satu radio Wi-Fi — kini logika dibalik dengan benar dan
+  semua radio (termasuk Wi-Fi virtual) di-driver bersamaan. Kedua ikon
+  slider memakai kotak 24×24 yang identik dan terpusat persis pada
+  treknya (digambar dengan metode glyph-terpusat yang sama seperti chip)
+  sehingga baris volume/brightness simetris dan rapi di kolom kanan.
+  Tulis brightness berjalan di worker thread MTA terpisah (antrean nilai
+  terbaru, throttle 40 ms di worker): panggilan WMI sinkron dari handler
+  input ditolak COM (`RPC_E_CANTCALLOUT_ININPUTSYNCCALL`) dan akan
+  menyendat UI thread. `WmiSetBrightness` harus dipanggil pada instance
+  monitor (path dari `__PATH`) dengan parameter dari in-signature metode
+  (`Timeout` VT_I4, `Brightness` VT_UI1) — panggilan pada path kelas atau
+  spawn dari objek kelas biasa selalu gagal. Selama panel terbuka, state
+  dibaca ulang tiap detik oleh timer jam sehingga perubahan brightness
+  eksternal (FN/Wi-Fi slider Windows) ikut tersinkron ke slider.
 - Redesign media minimalis (setelah Phase 8): judul/artis tidak lagi
   ditampilkan pada pill compact; compact hanya artwork + bar frekuensi
   yang berkelompok rapi di tengah (tidak menyebar ke tepi). Menekan pill
@@ -294,9 +349,33 @@ Aplikasi Win32 kosong yang buildable dan runnable. Belum ada Dynamic Island.
   SMTC saat user join), sehingga deteksi panggilan ditambah lewat
   `VoiceSessionService`: polling sesi audio capture WASAPI per-proses
   (Discord/Zoom/Teams/dll. dengan sesi capture aktif) + nama server dari
-  judul window Discord; mikrofon Discord di-toggle via Ctrl+Shift+M,
-  sedangkan hangup hanya berfungsi pada sesi panggilan yang memang
-  mempublikasikan SMTC.
+  judul window Discord. Tombol akhiri panggilan untuk panggilan Discord yang terdeteksi lewat
+  mikrofon kini benar-benar memutus panggilan: `DiscordCallControl`
+  mencari window utama Discord, meminta UI Automation membaca pohon
+  aksesibilitas Chromium, menemukan tombol **Disconnect** di panel suara,
+  lalu memanggil `IUIAutomationInvokePattern::Invoke`. Pencarian dan
+  pemanggilan berjalan di worker thread singkat supaya UI island tidak
+  pernah tertahan oleh panggilan lintas-proses. Mute dan deafen kemudian
+  dipindah dari shortcut keyboard sintetis (`SendInput` Ctrl+Shift+M/D —
+  yang justru membuka terminal ke aplikasi foreground) ke tombol panel
+  suara Discord sendiri lewat `IUIAutomationTogglePattern` pada tombol
+  **Mute**/**Unmute** dan **Deafen**/**Undeafen**; state yang dibaca balik
+  dari tombol tersebut menjadi satu-satunya sumber kebenaran ikon island
+  (dipolling ~1 dtk saat panggilan aktif, ~3 dtk saat idle). Kehadiran
+  tombol **Disconnect** dipakai sebagai sinyal langsung "terhubung ke
+  voice channel", sehingga panggilan yang senyap (tidak ada sesi audio)
+  tetap terdeteksi lewat UI Automation, dan panggilan dinyatakan berakhir
+  setelah dua refresh berturut-turut tanpa tombol tersebut. Untuk sesi panggilan yang
+  memang mempublikasikan SMTC, tombol yang sama tetap memakai
+  `StopPlayback`. Ikon akhiri panggilan memakai aset desain
+  `assets/icons/end-call-icon.png` (PNG 512x512) yang di-embed sebagai
+  RCDATA di executable lalu didekode lewat WIC menjadi bitmap Direct2D,
+  sehingga tampilannya identik dengan aset tanpa bergantung pada file
+  eksternal saat runtime. Selain itu, hover pada kontrol expanded kini
+  menampilkan chip tooltip kecil di atas tombol (Previous, Play / Pause,
+  Next, Mute/Unmute, Deafen/Undeafen, End call); posisi tombol dideteksi
+  di `WindowManager` dan dikirim ke renderer lewat
+  `IslandAnimationParams::hoveredControl`.
 
 ### Verification
 
@@ -383,23 +462,28 @@ Aplikasi Win32 kosong yang buildable dan runnable. Belum ada Dynamic Island.
 
 ### Implementation Notes
 
-- Satu timer animasi 16 ms (`kAnimationTimerId`) di `WindowManager` aktif
-  hanya selama ada transisi berjalan atau waveform perlu digambar; berhenti
-  total (`KillTimer`) setelahnya. Frame di-render hanya bila ada perubahan
-  visual; log layout disupresi selama transisi agar tidak spam.
-- Transisi mode 300 ms ease-in-out cubic menginterpolasi seluruh layout
-  (capsule terpusat-atas tetap anchor, elemen bersama-sama di-lerp). Elemen
-  yang hanya ada di satu state tidak di-lerp dari rect nol: elemen sumber
-  hilang di paruh pertama, elemen tujuan muncul di rect target pada paruh
-  kedua; konten difade 0.35→1. Window/layered surface di-resize bertahap per
-  frame sehingga tidak ada layout jump.
-- Track change: konten baru fade+naik 6→0 px selama 220 ms (ease-out cubic,
-  termasuk artwork). Play/pause: ikon fade+scale ease-out-back 180 ms dengan
+- Animasi dijadwalkan oleh `AnimationPump`: waitable timer resolusi tinggi
+  (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, fallback timer biasa) di worker
+  thread yang mem-post pesan frame tiap 8 ms, aktif hanya selama ada
+  transisi/waveform/hover dan berhenti (`CancelWaitableTimer`) saat settled.
+  Tick `WM_TIMER` lama (~15,6 ms, mudah tertunda antrean pesan) tidak lagi
+  dipakai untuk animasi.
+- Layered surface tumbuh-monoton: DIB dan memori DC dipakai ulang lintas
+  transisi, dan `UpdateLayeredWindow` hanya mem-present sub-rect yang
+  dibutuhkan, sehingga tidak ada alokasi per frame.
+- Transisi mode 200 ms ease-out cubic menginterpolasi seluruh layout
+  (capsule terpusat-atas tetap anchor, elemen bersama-sama di-lerp). Frame
+  pertama sengaja diberi lead 8 ms supaya klik langsung terlihat bergerak
+  tanpa menunggu tick pertama; konten difade 0.6→1. Elemen yang hanya ada di
+  satu state tidak di-lerp dari rect nol: elemen sumber hilang di paruh
+  pertama, elemen tujuan muncul di rect target pada paruh kedua.
+- Track change: konten baru fade+naik 6→0 px selama 150 ms (ease-out cubic,
+  termasuk artwork). Play/pause: ikon fade+scale ease-out-back 130 ms dengan
   ring tombol yang menyala sesaat. Hover (TrackMouseEvent/leave): alpha
-  border capsule naik 0.05→0.20 dalam 120 ms.
-- Waveform: tinggi bar dimodulasi sinus dari phase waktu hanya saat
-  compact+playing dan di-render ~20 fps (throttle 50 ms dari tick 16 ms);
-  paused/idle statis tanpa timer. Parameter per-frame dibundel di
+  border capsule naik 0.05→0.20 dalam 80 ms.
+- Waveform: tinggi bar dimodulasi dari level audio asli (fallback sinus dari
+  phase waktu) hanya saat compact+playing dan di-render ~30 fps (throttle
+  33 ms); paused/idle statis tanpa timer. Parameter per-frame dibundel di
   `core::IslandAnimationParams` dan dikonsumsi renderer.
 - Bug ditemukan saat pengujian: `D2D1_LAYER_PARAMETERS{}` zero-initialize
   membuat mask transform nol (bukan identity) sehingga konten tak terlihat;
@@ -408,9 +492,13 @@ Aplikasi Win32 kosong yang buildable dan runnable. Belum ada Dynamic Island.
 ### Verification
 
 - Build Debug dan Release x64 bersih dengan `/W4` dan warnings-as-errors.
-- Appearance: dimensi surface per frame tumbuh halus 275×150 → 525×175 dalam
-  ±300 ms. Expand: 525→580 bertahap; frame tengah bersih (tanpa elemen
-  beterbangan dari rect nol) setelah perbaikan blending.
+- Responsivitas (Release, diukur lewat `GetWindowRect` dari proses lain):
+  perintah expand yang diproses sinkron sudah mengubah jendela 280×70 →
+  300×90 sebelum handler kembali (frame pertama langsung bergerak), lalu
+  mencapai 455×240 dalam ±170 ms. Collapse 455×240 → 435×220 seketika dan
+  settled 281×70 (surface) dalam ±155 ms. Tiga siklus expand/collapse
+  berturut-turut tanpa `WARN`/`ERROR`, animasi idle dan expanded tetap
+  tergambar benar.
 - Waveform: dua frame berjarak ±0,6 s menunjukkan tinggi bar berbeda saat
   playing; settled paused statis. Ikon play/pause: frame tengah terlihat
   meredup/skala dibanding settled. Track change: frame ±70 ms setelah track
@@ -479,6 +567,29 @@ Aplikasi Win32 kosong yang buildable dan runnable. Belum ada Dynamic Island.
 - Smoke test multi-konfigurasi: DPI/work-area messages dan siklus monitor
   logic dari phase sebelumnya tetap lolos; penggantian skala fisik/
   multi-monitor fisik tidak tersedia di mesin ini (keterbatasan tercatat).
+- Discord end-call: tombol **Disconnect** di panel suara Discord ditemukan
+  lewat UI Automation dan dipastikan mendukung `IUIAutomationInvokePattern`
+  (uji non-destruktif saat panggilan aktif: tombol terdeteksi *invokable*,
+  panggilan tidak diputus). Pemanggilan `Invoke` berjalan di worker thread
+  `DiscordCallControl`, sehingga UI island tidak pernah terblokir.
+- Discord mute/deafen (live, panggilan aktif): klik mic/deafen di island
+  men-toggle tombol **Mute**/**Deafen** Discord lewat
+  `IUIAutomationTogglePattern` (probe UIA mengonfirmasi toggle state
+  berubah On/Off di kedua tombol, dan ikon island menjadi merah mengikuti
+  state yang dibaca balik); perubahan mute/deafen langsung di Discord juga
+  tersinkron ke island lewat polling. Tidak ada jendela terminal/PowerShell
+  yang terbuka — tidak ada lagi `SendInput` di jalur ini. Saat Discord tidak
+  terhubung ke voice channel, island tetap Idle (tidak ada deteksi palsu)
+  dan log bersih dari WARN/ERROR.
+- Panel idle (live): klik pill idle membuka panel 425×210 — kalender
+  Desember 2026 terbukti benar (1 Des = Selasa, hari pertama locale
+  Senin; tanggal 8 ter-highlight), baterai 100% • Charging terbaca,
+  status Wi-Fi ON terbaca akurat dari sistem, dan toggle Dark theme
+  terbukti bolak-balik mengikuti registry `AppsUseLightTheme` (chip
+  berubah hijau/gray sesuai state). Radio Bluetooth pada mesin uji tidak
+  tersedia dan chip-nya benar tampil redup "unavailable" (klik diabaikan
+  dengan log) — jalur toggle radio yang sama dipakai Wi-Fi/Airplane.
+  Log bersih dari WARN/ERROR selama pengujian.
 - Dokumentasi final: README diperbarui (status, fitur autostart, seksi
   Packaging + troubleshooting `0x800B0109`), rencana ini ditandai selesai.
 

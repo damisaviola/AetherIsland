@@ -12,6 +12,8 @@ namespace aether::core
             return L"Compact";
         case IslandMode::Expanded:
             return L"Expanded";
+        case IslandMode::IdlePanel:
+            return L"IdlePanel";
         }
 
         return L"Unknown";

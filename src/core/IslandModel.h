@@ -11,7 +11,24 @@ namespace aether::core
     {
         Idle,
         Compact,
-        Expanded
+        Expanded,
+        // Clicking the idle pill opens this detail panel (calendar, battery
+        // estimate, quick toggles) at the expanded size. It is a peer of
+        // Idle, not of Expanded: it only exists while nothing is playing.
+        IdlePanel
+    };
+
+    // Expanded-state control currently under the pointer. Used to render the
+    // hover tooltip that names the button ("Mute", "End call", ...).
+    enum class IslandControl
+    {
+        None,
+        Previous,
+        PlayPause,
+        Next,
+        Microphone,
+        Deafen,
+        Hangup
     };
 
     struct IslandMediaState
@@ -51,6 +68,9 @@ namespace aether::core
         bool present{ false };
         bool charging{ false };
         int percent{ -1 };
+        // Minutes of runtime left while discharging; -1 when Windows does
+        // not report an estimate.
+        int estimatedMinutes{ -1 };
     };
 
     // Per-frame animation state consumed by the renderer. Defaults describe a
@@ -72,5 +92,25 @@ namespace aether::core
         bool callMode{ false };
         bool callMuted{ false };
         bool callDeafened{ false };
+        IslandControl hoveredControl{ IslandControl::None };
+        // Idle-panel quick toggles (Wi-Fi, Bluetooth, Airplane, Dark theme).
+        // hoveredToggle is 0..3, or -1 when the pointer is not over a chip.
+        int idlePanelHoveredToggle{ -1 };
+        // 0 = volume slider, 1 = brightness slider, -1 = neither.
+        int idlePanelHoveredSlider{ -1 };
+        bool wifiAvailable{ false };
+        bool wifiOn{ false };
+        bool bluetoothAvailable{ false };
+        bool bluetoothOn{ false };
+        bool airplaneAvailable{ false };
+        bool airplaneOn{ false };
+        bool darkTheme{ false };
+        // Idle-panel sliders. Values are only meaningful when the matching
+        // available flag is set; brightness is -1 when unknown.
+        float volume{ 0.0f };
+        bool volumeAvailable{ false };
+        bool volumeMuted{ false };
+        int brightness{ -1 };
+        bool brightnessAvailable{ false };
     };
 }

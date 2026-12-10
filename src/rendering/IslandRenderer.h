@@ -75,6 +75,20 @@ namespace aether::rendering
             const IslandLayout& layout,
             const core::BatteryInfo& battery,
             const core::IslandAnimationParams& animation);
+        void DrawIdlePanel(
+            const IslandLayout& layout,
+            const core::BatteryInfo& battery,
+            const core::IslandAnimationParams& animation);
+        void DrawToggleIcon(
+            int index,
+            D2D1_POINT_2F center,
+            float radius,
+            const D2D1_COLOR_F& color);
+        void DrawClockGlyph(
+            D2D1_POINT_2F center,
+            float radius,
+            const SYSTEMTIME& time,
+            float phaseSeconds);
         void DrawWaveform(
             const RectF& bounds,
             bool isPlaying,
@@ -90,6 +104,12 @@ namespace aether::rendering
             bool callMode,
             bool callMuted,
             bool callDeafened);
+        void DrawControlTooltip(
+            const IslandLayout& layout,
+            core::IslandControl control,
+            bool callMuted,
+            bool callDeafened);
+        void EnsureEndCallBitmap();
         void DrawPlayPauseIcon(D2D1_POINT_2F center, bool isPlaying);
         void DrawSkipIcon(D2D1_POINT_2F center, bool forward);
         void DrawTextLine(
@@ -113,6 +133,10 @@ namespace aether::rendering
         ComPtr<IDWriteTextFormat> compactGlyphFormat_;
         ComPtr<IDWriteTextFormat> expandedGlyphFormat_;
         ComPtr<IDWriteTextFormat> clockFormat_;
+        ComPtr<IDWriteTextFormat> panelTitleFormat_;
+        ComPtr<IDWriteTextFormat> panelClockFormat_;
+        ComPtr<IDWriteTextFormat> toggleIconFormat_;
+        ComPtr<IDWriteTextFormat> tooltipFormat_;
 
         ComPtr<IDWriteInlineObject> compactTitleTrimming_;
         ComPtr<IDWriteInlineObject> compactArtistTrimming_;
@@ -121,5 +145,7 @@ namespace aether::rendering
 
         std::shared_ptr<const core::ArtworkImage> artwork_;
         ComPtr<ID2D1Bitmap> artworkBitmap_;
+        ComPtr<ID2D1Bitmap> endCallBitmap_;
+        bool endCallIconAttempted_{ false };
     };
 }

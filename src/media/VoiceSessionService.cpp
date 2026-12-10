@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <audioclient.h>
 #include <audiopolicy.h>
+#include <endpointvolume.h>
 #include <mmdeviceapi.h>
 
 #include <algorithm>

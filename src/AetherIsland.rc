@@ -1,0 +1,5 @@
+#include "rendering/ResourceIds.h"
+
+// End-call glyph comes straight from the PNG asset so the visual stays in
+// sync with design. Embedded as RCDATA to keep the executable self-contained.
+IDR_END_CALL_ICON RCDATA "assets\\icons\\end-call-icon.png"

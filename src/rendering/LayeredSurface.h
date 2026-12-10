@@ -18,8 +18,10 @@ namespace aether::rendering
         LayeredSurface& operator=(LayeredSurface&&) = delete;
 
         bool Resize(int width, int height);
-        bool Present(HWND window, int x, int y) const;
+        bool Present(HWND window, int x, int y, int width, int height) const;
 
+        // Capacity of the backing DIB, which is grown on demand and reused
+        // across mode transitions so no allocation happens per animation frame.
         [[nodiscard]] int Width() const noexcept
         {
             return width_;

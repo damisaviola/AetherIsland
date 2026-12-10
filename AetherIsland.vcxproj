@@ -78,11 +78,14 @@
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>WindowsApp.lib;Shcore.lib;d2d1.lib;dwrite.lib;uuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>WindowsApp.lib;Shcore.lib;d2d1.lib;dwrite.lib;windowscodecs.lib;uiautomationcore.lib;uuid.lib;wbemuuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Manifest>
       <AdditionalManifestFiles>$(ProjectDir)src\AetherIsland.manifest;%(AdditionalManifestFiles)</AdditionalManifestFiles>
     </Manifest>
+    <ResourceCompile>
+      <AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ResourceCompile>
   </ItemDefinitionGroup>
 
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
@@ -106,24 +109,34 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
-      <AdditionalDependencies>WindowsApp.lib;Shcore.lib;d2d1.lib;dwrite.lib;uuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>WindowsApp.lib;Shcore.lib;d2d1.lib;dwrite.lib;windowscodecs.lib;uiautomationcore.lib;uuid.lib;wbemuuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Manifest>
       <AdditionalManifestFiles>$(ProjectDir)src\AetherIsland.manifest;%(AdditionalManifestFiles)</AdditionalManifestFiles>
     </Manifest>
+    <ResourceCompile>
+      <AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ResourceCompile>
   </ItemDefinitionGroup>
+
+  <ItemGroup>
+    <ResourceCompile Include="src\AetherIsland.rc" />
+  </ItemGroup>
 
   <ItemGroup>
     <ClCompile Include="src\main.cpp" />
     <ClCompile Include="src\core\Application.cpp" />
     <ClCompile Include="src\core\IslandModel.cpp" />
     <ClCompile Include="src\media\AudioLevelService.cpp" />
+    <ClCompile Include="src\media\DiscordCallControl.cpp" />
     <ClCompile Include="src\media\MediaSessionService.cpp" />
     <ClCompile Include="src\media\VoiceSessionService.cpp" />
     <ClCompile Include="src\rendering\IslandLayout.cpp" />
     <ClCompile Include="src\rendering\IslandRenderer.cpp" />
     <ClCompile Include="src\rendering\LayeredSurface.cpp" />
+    <ClCompile Include="src\system\QuickSettingsService.cpp" />
     <ClCompile Include="src\utils\Logger.cpp" />
+    <ClCompile Include="src\window\AnimationPump.cpp" />
     <ClCompile Include="src\window\WindowManager.cpp" />
   </ItemGroup>
 
@@ -132,12 +145,16 @@
     <ClInclude Include="src\core\Application.h" />
     <ClInclude Include="src\core\IslandModel.h" />
     <ClInclude Include="src\media\AudioLevelService.h" />
+    <ClInclude Include="src\media\DiscordCallControl.h" />
     <ClInclude Include="src\media\MediaSessionService.h" />
     <ClInclude Include="src\media\VoiceSessionService.h" />
     <ClInclude Include="src\rendering\IslandLayout.h" />
     <ClInclude Include="src\rendering\IslandRenderer.h" />
     <ClInclude Include="src\rendering\LayeredSurface.h" />
+    <ClInclude Include="src\rendering\ResourceIds.h" />
+    <ClInclude Include="src\system\QuickSettingsService.h" />
     <ClInclude Include="src\utils\Logger.h" />
+    <ClInclude Include="src\window\AnimationPump.h" />
     <ClInclude Include="src\window\WindowManager.h" />
   </ItemGroup>
 
