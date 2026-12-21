@@ -18,6 +18,22 @@ namespace aether::core
         IdlePanel
     };
 
+    enum class IslandActivity
+    {
+        None,
+        Music,
+        Call
+    };
+
+    // Content shown in the detached circular satellite bubble when two
+    // activities coexist (Apple Split Dynamic Island).
+    enum class SecondaryBubbleKind
+    {
+        None,
+        Music,
+        Call
+    };
+
     // Expanded-state control currently under the pointer. Used to render the
     // hover tooltip that names the button ("Mute", "End call", ...).
     enum class IslandControl
@@ -32,13 +48,16 @@ namespace aether::core
     };
 
     // Transient content shown inside the idle pill when a system value
-    // changes (volume/brightness/mute), then crossfaded back to the clock.
+    // changes (volume/brightness/mute, charger plugged/unplugged), then
+    // crossfaded back to the clock.
     enum class IdleOsdKind
     {
         None,
         Volume,
         Brightness,
-        Muted
+        Muted,
+        Charging,
+        OnBattery
     };
 
     struct IslandMediaState
@@ -77,6 +96,9 @@ namespace aether::core
     {
         bool present{ false };
         bool charging{ false };
+        // True while the machine is running from AC power, independent of
+        // whether the battery is actively charging (full or charge-limited).
+        bool pluggedIn{ false };
         int percent{ -1 };
         // Minutes of runtime left while discharging; -1 when Windows does
         // not report an estimate.
@@ -95,11 +117,14 @@ namespace aether::core
         float waveformPhaseSeconds{ 0.0f };
         bool waveformAnimated{ false };
         float idlePhaseSeconds{ 0.0f };
-        // Mini OSD inside the idle pill: alpha crossfades against the clock,
-        // osdValue animates the bar, osdPercent is the immediate readout.
+        // Mini OSD inside the idle/compact pill: alpha crossfades against the
+        // underlying content, osdValue animates the full-pill fill, osdPercent
+        // is the immediate readout, and osdElapsedSeconds drives plug-in/out
+        // sweep and shimmer animations.
         IdleOsdKind idleOsdKind{ IdleOsdKind::None };
         float idleOsdAlpha{ 0.0f };
         float idleOsdValue{ 0.0f };
+        float idleOsdElapsedSeconds{ 0.0f };
         int idleOsdPercent{ 0 };
         // Real audio spectrum levels (0..1 per band) from loopback capture;
         // used instead of the synthesized animation when available.
@@ -108,7 +133,17 @@ namespace aether::core
         bool callMode{ false };
         bool callMuted{ false };
         bool callDeafened{ false };
+        float callSpeakingLevel{ 0.0f };
+        std::wstring callAppName;
+        std::wstring callSubtitle;
+        std::wstring callDuration;
+        // Split Dynamic Island satellite bubble state (coexisting second
+        // activity so Call, Music, and Control Center never collide).
+        SecondaryBubbleKind secondaryBubbleKind{ SecondaryBubbleKind::None };
+        bool secondaryBubbleHovered{ false };
+        float secondaryBubbleOpacity{ 1.0f };
         IslandControl hoveredControl{ IslandControl::None };
+        bool progressHovered{ false };
         // Idle-panel quick toggles (Wi-Fi, Bluetooth, Airplane, Dark theme).
         // hoveredToggle is 0..3, or -1 when the pointer is not over a chip.
         int idlePanelHoveredToggle{ -1 };

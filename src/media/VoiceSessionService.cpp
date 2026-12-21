@@ -93,11 +93,11 @@ namespace
         }
 
         const std::wstring title(buffer, static_cast<std::size_t>(length));
-        // Only accept the main Discord window pattern
-        // ("#channel | Server - Discord"); subsidiary windows titled just
-        // "Discord" would otherwise win the race and yield no server name.
+        // Accept Discord's main window patterns ("#channel | Server - Discord"
+        // or "Discord | #channel | Server") rather than bare "Discord".
         if (title.find(L" | ") != std::wstring::npos &&
-            title.rfind(L" - Discord") != std::wstring::npos)
+            (title.rfind(L" - Discord") != std::wstring::npos ||
+                title.rfind(L"Discord | ", 0) == 0))
         {
             gTitleResult = title;
             return FALSE;
@@ -106,7 +106,65 @@ namespace
         return TRUE;
     }
 
-    std::wstring ReadServerTitle(std::wstring_view processName, std::wstring_view displayName)
+    struct ParsedWindowContext final
+    {
+        std::wstring title;
+        std::wstring subtitle;
+    };
+
+    ParsedWindowContext ParseDiscordTitle(const std::wstring& raw)
+    {
+        ParsedWindowContext ctx;
+        if (raw.empty())
+        {
+            return ctx;
+        }
+
+        // Format A: "Discord | #channel | Server"
+        if (raw.rfind(L"Discord | ", 0) == 0)
+        {
+            const std::wstring rest = raw.substr(10);
+            const std::size_t pipe = rest.find(L" | ");
+            if (pipe != std::wstring::npos)
+            {
+                ctx.title = rest.substr(0, pipe);
+                ctx.subtitle = rest.substr(pipe + 3);
+            }
+            else
+            {
+                ctx.title = rest;
+            }
+            return ctx;
+        }
+
+        // Format B: "#channel | Server - Discord" or "@User - Discord"
+        std::wstring trimmed = raw;
+        const std::size_t suffix = trimmed.rfind(L" - Discord");
+        if (suffix != std::wstring::npos)
+        {
+            trimmed.erase(suffix);
+        }
+
+        const std::size_t pipe = trimmed.find(L" | ");
+        if (pipe != std::wstring::npos)
+        {
+            const std::wstring left = trimmed.substr(0, pipe);
+            const std::wstring right = trimmed.substr(pipe + 3);
+            // Put server or channel cleanly: "#channel" + "Server"
+            ctx.title = right.empty() ? left : right;
+            ctx.subtitle = right.empty() ? std::wstring{} : left;
+        }
+        else if (!trimmed.empty() && trimmed != L"Discord")
+        {
+            ctx.title = trimmed;
+        }
+
+        return ctx;
+    }
+
+    ParsedWindowContext ReadWindowContext(
+        std::wstring_view processName,
+        std::wstring_view displayName)
     {
         gTitleTargetProcess = Lowercase(std::wstring(processName));
         gTitleResult.clear();
@@ -116,20 +174,14 @@ namespace
             return {};
         }
 
-        // Discord window titles look like "#channel | Server - Discord".
-        const std::size_t pipe = gTitleResult.find(L" | ");
-        const std::size_t suffix = gTitleResult.rfind(L" - ");
-        if (pipe != std::wstring::npos && suffix != std::wstring::npos && suffix > pipe + 3)
-        {
-            return gTitleResult.substr(pipe + 3, suffix - (pipe + 3));
-        }
-
         if (displayName == L"Discord")
         {
-            return {};
+            return ParseDiscordTitle(gTitleResult);
         }
 
-        return gTitleResult;
+        ParsedWindowContext ctx;
+        ctx.title = gTitleResult;
+        return ctx;
     }
 
     struct FoundVoice final
@@ -138,19 +190,13 @@ namespace
         std::wstring key;
         std::wstring displayName;
         std::wstring title;
+        std::wstring subtitle;
     };
 
-    FoundVoice ScanCaptureSessions()
+    FoundVoice ScanCaptureSessions(IMMDeviceEnumerator* enumerator)
     {
         FoundVoice result;
-
-        ComPtr<IMMDeviceEnumerator> enumerator;
-        if (FAILED(::CoCreateInstance(
-                __uuidof(MMDeviceEnumerator),
-                nullptr,
-                CLSCTX_ALL,
-                __uuidof(IMMDeviceEnumerator),
-                reinterpret_cast<void**>(enumerator.GetAddressOf()))))
+        if (enumerator == nullptr)
         {
             return result;
         }
@@ -224,10 +270,13 @@ namespace
                     continue;
                 }
 
+                const ParsedWindowContext context =
+                    ReadWindowContext(app.processName, app.displayName);
                 result.found = true;
                 result.key = std::wstring(app.processName);
                 result.displayName = app.displayName;
-                result.title = ReadServerTitle(app.processName, app.displayName);
+                result.title = context.title;
+                result.subtitle = context.subtitle;
                 return result;
             }
         }
@@ -238,6 +287,23 @@ namespace
 
 namespace aether::media
 {
+    void ReadDiscordContext(std::wstring& outTitle, std::wstring& outSubtitle)
+    {
+        for (const std::wstring_view proc :
+            { std::wstring_view(L"discord.exe"),
+              std::wstring_view(L"discordptb.exe"),
+              std::wstring_view(L"discordcanary.exe") })
+        {
+            const ParsedWindowContext context = ReadWindowContext(proc, L"Discord");
+            if (!context.title.empty() || !context.subtitle.empty())
+            {
+                outTitle = context.title;
+                outSubtitle = context.subtitle;
+                return;
+            }
+        }
+    }
+
     VoiceSessionService::~VoiceSessionService()
     {
         Stop();
@@ -292,10 +358,18 @@ namespace aether::media
             return;
         }
 
+        ComPtr<IMMDeviceEnumerator> enumerator;
+        ::CoCreateInstance(
+            __uuidof(MMDeviceEnumerator),
+            nullptr,
+            CLSCTX_ALL,
+            __uuidof(IMMDeviceEnumerator),
+            reinterpret_cast<void**>(enumerator.GetAddressOf()));
+
         std::wstring activeKey;
         while (!stopping_)
         {
-            const FoundVoice found = ScanCaptureSessions();
+            const FoundVoice found = ScanCaptureSessions(enumerator.Get());
             const std::wstring foundKey = found.found ? found.key : std::wstring{};
 
             if (foundKey != activeKey)
@@ -305,6 +379,7 @@ namespace aether::media
                     published_.active = found.found;
                     published_.appDisplayName = found.displayName;
                     published_.title = found.title;
+                    published_.subtitle = found.subtitle;
                     published_.sinceTick = found.found ? ::GetTickCount64() : 0;
                 }
 

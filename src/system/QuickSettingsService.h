@@ -80,8 +80,8 @@ namespace aether::system
         void ApplyLiveChanges();
 
         // Enables/disables the worker's periodic brightness readback. The
-        // island turns this on only while the idle pill is visible, keeping
-        // WMI polling out of the way everywhere else.
+        // island turns this on only while the idle or compact pill is
+        // visible, keeping WMI polling out of the way everywhere else.
         void SetBrightnessMonitoring(bool enabled);
 
         // Each toggle returns false when the radio is unavailable or an

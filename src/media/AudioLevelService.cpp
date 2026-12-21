@@ -6,11 +6,11 @@
 #include <mmdeviceapi.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <complex>
 #include <cstdio>
 #include <cstring>
-#include <deque>
 #include <string>
 #include <vector>
 #include <wrl/client.h>
@@ -75,21 +75,35 @@ namespace
         }
     }
 
+    const std::array<float, kBlockSamples>& HannWindow()
+    {
+        static const std::array<float, kBlockSamples> window = []()
+        {
+            std::array<float, kBlockSamples> table{};
+            for (int i = 0; i < kBlockSamples; ++i)
+            {
+                table[i] = 0.5f -
+                    0.5f * std::cos(2.0f * kPi * static_cast<float>(i) /
+                        static_cast<float>(kBlockSamples - 1));
+            }
+            return table;
+        }();
+        return window;
+    }
+
     void AnalyzeBlock(
         const float* samples,
         int sampleRate,
+        std::vector<std::complex<float>>& spectrum,
         float (&levels)[5])
     {
         constexpr float kBandLow[5] = { 20.0f, 120.0f, 300.0f, 800.0f, 2500.0f };
         constexpr float kBandHigh[5] = { 120.0f, 300.0f, 800.0f, 2500.0f, 8000.0f };
 
-        std::vector<std::complex<float>> spectrum(kBlockSamples);
+        const auto& window = HannWindow();
         for (int i = 0; i < kBlockSamples; ++i)
         {
-            const float window = 0.5f -
-                0.5f * std::cos(2.0f * kPi * static_cast<float>(i) /
-                    static_cast<float>(kBlockSamples - 1));
-            spectrum[i] = samples[i] * window;
+            spectrum[i] = std::complex<float>(samples[i] * window[i], 0.0f);
         }
 
         RunFft(spectrum);
@@ -391,7 +405,10 @@ namespace aether::media
             std::to_wstring(channels) + L" channels, float=" +
             std::to_wstring(isFloat ? 1 : 0) + L").");
 
-        std::deque<float> accumulator;
+        std::vector<float> accumulator;
+        accumulator.reserve(static_cast<std::size_t>(kBlockSamples) * 4);
+        std::size_t readOffset = 0;
+        std::vector<std::complex<float>> spectrum(kBlockSamples);
         float smoothed[5]{};
 
         while (!channel.stopping.load(std::memory_order_acquire))
@@ -431,6 +448,7 @@ namespace aether::media
             }
 
             const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+            const float invChannels = 1.0f / static_cast<float>(channels);
             if (data != nullptr && !silent)
             {
                 for (UINT32 frame = 0; frame < frames; ++frame)
@@ -462,29 +480,25 @@ namespace aether::media
                         }
                     }
 
-                    accumulator.push_back(mono / static_cast<float>(channels));
+                    accumulator.push_back(mono * invChannels);
                 }
             }
             else
             {
-                for (UINT32 frame = 0; frame < frames; ++frame)
-                {
-                    accumulator.push_back(0.0f);
-                }
+                accumulator.insert(accumulator.end(), frames, 0.0f);
             }
 
             captureClient->ReleaseBuffer(frames);
 
-            while (accumulator.size() >= static_cast<std::size_t>(kBlockSamples))
+            while (accumulator.size() - readOffset >= static_cast<std::size_t>(kBlockSamples))
             {
-                float block[kBlockSamples];
-                for (int i = 0; i < kBlockSamples; ++i)
-                {
-                    block[i] = accumulator.front();
-                    accumulator.pop_front();
-                }
+                AnalyzeBlock(
+                    accumulator.data() + readOffset,
+                    sampleRate,
+                    spectrum,
+                    smoothed);
+                readOffset += static_cast<std::size_t>(kBlockSamples);
 
-                AnalyzeBlock(block, sampleRate, smoothed);
                 for (std::size_t i = 0; i < channel.levels.size(); ++i)
                 {
                     channel.levels[i].store(
@@ -492,6 +506,25 @@ namespace aether::media
                 }
                 channel.lastUpdateTick.store(
                     ::GetTickCount64(), std::memory_order_release);
+            }
+
+            if (readOffset > 0)
+            {
+                const std::size_t remaining = accumulator.size() - readOffset;
+                if (remaining == 0)
+                {
+                    accumulator.clear();
+                    readOffset = 0;
+                }
+                else if (readOffset >= static_cast<std::size_t>(kBlockSamples) * 2)
+                {
+                    std::memmove(
+                        accumulator.data(),
+                        accumulator.data() + readOffset,
+                        remaining * sizeof(float));
+                    accumulator.resize(remaining);
+                    readOffset = 0;
+                }
             }
         }
 

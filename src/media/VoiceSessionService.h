@@ -13,8 +13,13 @@ namespace aether::media
         bool active{ false };
         std::wstring appDisplayName;
         std::wstring title;
+        std::wstring subtitle;
         ULONGLONG sinceTick{ 0 };
     };
+
+    // Reads the current Discord main window title (channel + server) so even
+    // silent UIA-detected calls display rich channel/server context.
+    void ReadDiscordContext(std::wstring& outTitle, std::wstring& outSubtitle);
 
     // Detects voice-call activity by polling WASAPI capture audio sessions:
     // known voice applications hold an active capture (microphone) session

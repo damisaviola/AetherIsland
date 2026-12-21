@@ -12,9 +12,32 @@ namespace aether::rendering
         }
     }
 
-    IslandLayout ComputeIslandLayout(core::IslandMode mode)
+    IslandLayout ComputeIslandLayout(
+        core::IslandMode mode,
+        bool callMode,
+        bool hasSecondaryBubble)
     {
         IslandLayout layout;
+
+        const auto attachBubble = [&layout, hasSecondaryBubble](bool expandedStyle)
+        {
+            if (!hasSecondaryBubble)
+            {
+                return;
+            }
+
+            const float gap = static_cast<float>(
+                expandedStyle ? config::kExpandedBubbleGap : config::kCompactBubbleGap);
+            const float size = static_cast<float>(
+                expandedStyle ? config::kExpandedBubbleSize : config::kCompactBubbleSize);
+            const float top = expandedStyle ? 14.0f : 0.0f;
+            layout.secondaryBubble = MakeRect(
+                layout.capsule.right + gap,
+                top,
+                size,
+                size);
+            layout.showSecondaryBubble = true;
+        };
 
         switch (mode)
         {
@@ -29,8 +52,28 @@ namespace aether::rendering
 
         case core::IslandMode::Compact:
         {
-            const float width = static_cast<float>(config::kCompactCapsuleWidth);
             const float height = static_cast<float>(config::kCompactCapsuleHeight);
+            if (callMode)
+            {
+                // Apple Dynamic Island compact call pill: glowing call badge +
+                // pulsing live indicator & tabular timer on the left wing,
+                // OLED negative space in the center, and multi-bar spectral
+                // voice equalizer on the right wing.
+                const float width = static_cast<float>(config::kCallCompactCapsuleWidth);
+                layout.capsule = MakeRect(0.0f, 0.0f, width, height);
+                layout.cornerRadius = height * 0.5f;
+
+                layout.artwork = MakeRect(5.0f, 5.0f, 22.0f, 22.0f);
+                layout.elapsed = MakeRect(32.0f, 0.0f, 88.0f, height);
+                layout.waveform = MakeRect(width - 54.0f, 8.0f, 44.0f, 16.0f);
+
+                layout.showArtwork = true;
+                layout.showWaveform = true;
+                attachBubble(false);
+                return layout;
+            }
+
+            const float width = static_cast<float>(config::kCompactCapsuleWidth);
             layout.capsule = MakeRect(0.0f, 0.0f, width, height);
             layout.cornerRadius = height * 0.5f;
 
@@ -42,63 +85,116 @@ namespace aether::rendering
 
             layout.showArtwork = true;
             layout.showWaveform = true;
+            attachBubble(false);
             return layout;
         }
 
         case core::IslandMode::Expanded:
         {
+            if (callMode)
+            {
+                // Apple Dynamic Island Expanded Call Card: 356×138 DIP capsule
+                // with glossy Discord/Call orb + speaking rings, signal-bar
+                // status eyebrow, server/channel & live green timer, recessed
+                // 7-bar spectral voice pill on the right, and three symmetrical
+                // Apple-glass action pills (Mute, Deafen, End) at the bottom.
+                const float width = static_cast<float>(config::kCallExpandedCapsuleWidth);
+                const float height = static_cast<float>(config::kCallExpandedCapsuleHeight);
+                layout.capsule = MakeRect(0.0f, 0.0f, width, height);
+                layout.cornerRadius = static_cast<float>(config::kCallExpandedCornerRadius);
+
+                layout.artwork = MakeRect(16.0f, 16.0f, 46.0f, 46.0f);
+                // Eyebrow status sits at y = 14..26; title & subtitle below it.
+                layout.title = MakeRect(72.0f, 26.0f, width - 174.0f, 21.0f);
+                layout.artist = MakeRect(72.0f, 47.0f, width - 174.0f, 17.0f);
+                // Recessed right-side voice equalizer pill container.
+                layout.waveform = MakeRect(width - 96.0f, 22.0f, 80.0f, 34.0f);
+
+                constexpr float buttonTop = 85.0f;
+                constexpr float buttonHeight = 38.0f;
+                constexpr float buttonWidth = 104.0f;
+                constexpr float buttonGap = 6.0f;
+                constexpr float firstLeft = 16.0f;
+                layout.previousButton = MakeRect(
+                    firstLeft, buttonTop, buttonWidth, buttonHeight);
+                layout.playPauseButton = MakeRect(
+                    firstLeft + buttonWidth + buttonGap,
+                    buttonTop,
+                    buttonWidth,
+                    buttonHeight);
+                layout.nextButton = MakeRect(
+                    firstLeft + (buttonWidth + buttonGap) * 2.0f,
+                    buttonTop,
+                    buttonWidth,
+                    buttonHeight);
+
+                layout.showArtwork = true;
+                layout.showText = true;
+                layout.showWaveform = true;
+                layout.showProgress = false;
+                layout.showControls = true;
+                attachBubble(true);
+                return layout;
+            }
+
+            // Authentic Apple Dynamic Island Expanded Now Playing layout:
+            //  - Top-left concentric album art (58×58), vertically balanced
+            //    title/artist in the middle, live mini equalizer top-right.
+            //  - Inline timeline scrubber: [elapsed] [===-----] [duration].
+            //  - Centered Apple Music transport controls below.
             const float width = static_cast<float>(config::kExpandedCapsuleWidth);
             const float height = static_cast<float>(config::kExpandedCapsuleHeight);
             layout.capsule = MakeRect(0.0f, 0.0f, width, height);
             layout.cornerRadius = static_cast<float>(config::kExpandedCornerRadius);
 
-            layout.artwork = MakeRect(18.0f, 14.0f, 52.0f, 52.0f);
-            layout.title = MakeRect(82.0f, 16.0f, width - 100.0f, 20.0f);
-            layout.artist = MakeRect(82.0f, 38.0f, width - 100.0f, 15.0f);
-            layout.waveform = MakeRect(82.0f, 58.0f, width - 100.0f, 20.0f);
+            layout.artwork = MakeRect(16.0f, 16.0f, 58.0f, 58.0f);
+            layout.title = MakeRect(86.0f, 25.0f, width - 144.0f, 22.0f);
+            layout.artist = MakeRect(86.0f, 49.0f, width - 144.0f, 16.0f);
+            layout.waveform = MakeRect(width - 48.0f, 34.0f, 32.0f, 22.0f);
 
-            layout.progressTrack = MakeRect(18.0f, 92.0f, width - 36.0f, 4.0f);
-            layout.elapsed = MakeRect(18.0f, 100.0f, 140.0f, 14.0f);
-            layout.duration = MakeRect(width - 158.0f, 100.0f, 140.0f, 14.0f);
+            layout.elapsed = MakeRect(16.0f, 89.0f, 44.0f, 14.0f);
+            layout.progressTrack = MakeRect(64.0f, 94.0f, width - 128.0f, 4.5f);
+            layout.duration = MakeRect(width - 60.0f, 89.0f, 44.0f, 14.0f);
 
             constexpr float playCenterX = static_cast<float>(config::kExpandedCapsuleWidth) * 0.5f;
-            constexpr float controlsCenterY = 134.0f;
-            layout.playPauseButton = MakeRect(playCenterX - 17.0f, controlsCenterY - 17.0f, 34.0f, 34.0f);
-            layout.previousButton = MakeRect(playCenterX - 62.0f, controlsCenterY - 15.0f, 30.0f, 30.0f);
-            layout.nextButton = MakeRect(playCenterX + 32.0f, controlsCenterY - 15.0f, 30.0f, 30.0f);
+            constexpr float controlsCenterY = 136.0f;
+            layout.playPauseButton = MakeRect(playCenterX - 20.0f, controlsCenterY - 20.0f, 40.0f, 40.0f);
+            layout.previousButton = MakeRect(playCenterX - 76.0f, controlsCenterY - 18.0f, 36.0f, 36.0f);
+            layout.nextButton = MakeRect(playCenterX + 40.0f, controlsCenterY - 18.0f, 36.0f, 36.0f);
 
             layout.showArtwork = true;
             layout.showText = true;
+            layout.showWaveform = true;
             layout.showProgress = true;
             layout.showControls = true;
+            attachBubble(true);
             return layout;
         }
 
         case core::IslandMode::IdlePanel:
         {
-            // Expanded width, taller than Expanded: calendar on the left;
-            // time/date/battery, two sliders, and the 2×2 toggle chips in
-            // the right column. The existing grow/shrink transition applies
-            // unchanged (only the target size differs).
+            // Apple Control Center style idle panel: concentric calendar card
+            // on the left; clock/date/battery header, two full-pill sliders,
+            // and 2×2 capsule quick toggles in the right column — all aligned
+            // to a uniform 14 DIP outer margin (14..186 vertically).
             const float width = static_cast<float>(config::kExpandedCapsuleWidth);
             const float height = static_cast<float>(config::kIdlePanelCapsuleHeight);
             layout.capsule = MakeRect(0.0f, 0.0f, width, height);
             layout.cornerRadius = static_cast<float>(config::kExpandedCornerRadius);
 
-            layout.idlePanelCalendar = MakeRect(18.0f, 12.0f, 172.0f, 176.0f);
+            layout.idlePanelCalendar = MakeRect(14.0f, 14.0f, 162.0f, 172.0f);
 
-            // Symmetric slider rows: identical 24×24 icon boxes on the left,
-            // identical tracks on the right, centers 20 DIP apart and each
-            // icon box centered exactly on its track.
-            layout.volumeIcon = MakeRect(206.0f, 75.0f, 24.0f, 24.0f);
-            layout.brightnessIcon = MakeRect(206.0f, 95.0f, 24.0f, 24.0f);
-            layout.volumeSlider = MakeRect(238.0f, 85.0f, 84.0f, 4.0f);
-            layout.brightnessSlider = MakeRect(238.0f, 105.0f, 84.0f, 4.0f);
+            // Full-pill Control Center sliders (26 DIP tall, icons embedded
+            // inside the left cap; the volume icon cap also toggles mute).
+            layout.volumeSlider = MakeRect(188.0f, 62.0f, 138.0f, 26.0f);
+            layout.volumeIcon = MakeRect(188.0f, 62.0f, 28.0f, 26.0f);
+            layout.brightnessSlider = MakeRect(188.0f, 94.0f, 138.0f, 26.0f);
+            layout.brightnessIcon = MakeRect(188.0f, 94.0f, 28.0f, 26.0f);
 
-            constexpr float chipWidth = 56.0f;
-            constexpr float chipHeight = 29.0f;
-            constexpr float firstChipX = 206.0f;
-            constexpr float firstChipY = 126.0f;
+            constexpr float chipWidth = 66.0f;
+            constexpr float chipHeight = 26.0f;
+            constexpr float firstChipX = 188.0f;
+            constexpr float firstChipY = 128.0f;
             for (int index = 0; index < 4; ++index)
             {
                 const float chipX =
@@ -110,6 +206,7 @@ namespace aether::rendering
             }
 
             layout.showIdlePanel = true;
+            attachBubble(true);
             return layout;
         }
         }

@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -45,14 +46,21 @@ namespace aether::window
         bool UpdateIsland();
         void SetMode(core::IslandMode mode);
         void BeginModeTransition(core::IslandMode target);
-        [[nodiscard]] rendering::IslandLayout CurrentLayout(ULONGLONG now) const;
-        [[nodiscard]] core::IslandAnimationParams CurrentAnimationParams(ULONGLONG now) const;
+        [[nodiscard]] rendering::IslandLayout CurrentLayout(uint64_t nowUs) const;
+        [[nodiscard]] core::IslandAnimationParams CurrentAnimationParams(uint64_t nowUs) const;
         [[nodiscard]] bool WaveformAnimationNeeded() const;
         [[nodiscard]] bool IsAnimationNeeded() const;
         void UpdateAnimationTimer();
         void StopAnimationTimer();
         void OnAnimationTimer();
+        void UpdateBrightnessMonitoring();
+        void InvalidateMonitorCache() noexcept;
+        bool EnsureMonitorCache();
         void HandleIslandClick(POINT clientPoint);
+        void SwitchToSecondaryActivity();
+        [[nodiscard]] bool ShowingCall() const noexcept;
+        [[nodiscard]] bool ShowingMusic() const noexcept;
+        [[nodiscard]] core::SecondaryBubbleKind ActiveSecondaryBubbleKind() const noexcept;
         void HandleQuickToggleClick(int index);
         [[nodiscard]] int QuickToggleIndexAt(POINT clientPoint) const noexcept;
         [[nodiscard]] float SliderFractionForPoint(
@@ -65,6 +73,10 @@ namespace aether::window
         void HandleQuickSettingsChange(WPARAM reason);
         void ShowIdleOsd(core::IdleOsdKind kind, float value, int percent);
         void ResetIdleOsd();
+        // Re-reads the power status and shows the charger OSD when the AC
+        // plug state changed while the idle pill is visible. Returns true
+        // when an OSD was started.
+        bool RefreshBattery();
         void UpdateProgressTimer();
         void StopProgressTimer();
         void UpdateClockTimer();
@@ -83,6 +95,9 @@ namespace aether::window
         HINSTANCE instance_{ nullptr };
         HWND hwnd_{ nullptr };
         HMONITOR targetMonitor_{ nullptr };
+        RECT cachedWorkArea_{};
+        UINT cachedDpi_{ USER_DEFAULT_SCREEN_DPI };
+        bool monitorCacheValid_{ false };
         UINT taskbarCreatedMessage_{ 0 };
         bool trayIconAdded_{ false };
         core::IslandMode mode_{ core::IslandMode::Idle };
@@ -98,6 +113,7 @@ namespace aether::window
         bool syntheticCall_{ false };
         rendering::IslandLayout layout_{};
         RECT capsuleRect_{};
+        RECT secondaryBubbleRect_{};
         RECT previousButtonRect_{};
         RECT playPauseButtonRect_{};
         RECT nextButtonRect_{};
@@ -118,9 +134,13 @@ namespace aether::window
         int discordDisconnectMisses_{ 0 };
         int lastClockMinute_{ -1 };
         core::BatteryInfo battery_{};
+        bool batteryBaselineReady_{ false };
         bool scrubbing_{ false };
         float scrubFraction_{ 0.0f };
         bool isCallSession_{ false };
+        bool hasMusic_{ false };
+        core::IslandActivity primaryActivity_{ core::IslandActivity::None };
+        core::SecondaryBubbleKind transitionBubbleKind_{ core::SecondaryBubbleKind::None };
         bool callMicMuted_{ false };
         bool callDeafened_{ false };
         bool modeTransitionActive_{ false };
@@ -128,7 +148,9 @@ namespace aether::window
         bool iconTransitionActive_{ false };
         bool animationTimerActive_{ false };
         bool hovered_{ false };
+        bool hoveredSecondaryBubble_{ false };
         core::IslandControl hoveredControl_{ core::IslandControl::None };
+        bool hoveredProgress_{ false };
         int hoveredToggle_{ -1 };
         int hoveredSlider_{ -1 };
         bool draggingVolume_{ false };
@@ -136,21 +158,26 @@ namespace aether::window
         int dragVolumePercent_{ -1 };
         int dragBrightnessPercent_{ -1 };
         float hoverAmount_{ 0.0f };
-        ULONGLONG modeTransitionStart_{ 0 };
-        ULONGLONG trackTransitionStart_{ 0 };
-        ULONGLONG iconTransitionStart_{ 0 };
-        ULONGLONG lastAnimationTick_{ 0 };
-        ULONGLONG lastWaveformRender_{ 0 };
+        std::array<float, 5> smoothedWaveformLevels_{};
+        bool waveformHasLiveSignal_{ false };
+        float callSpeakingLevel_{ 0.0f };
+        uint64_t modeTransitionStartUs_{ 0 };
+        uint64_t trackTransitionStartUs_{ 0 };
+        uint64_t iconTransitionStartUs_{ 0 };
+        uint64_t lastAnimationTickUs_{ 0 };
+        uint64_t lastWaveformRenderUs_{ 0 };
         ULONGLONG lastIdleRender_{ 0 };
-        ULONGLONG lastOsdRender_{ 0 };
-        // Transient mini OSD: kind/value/target plus the timers that drive
-        // the crossfade and the auto-dismiss.
+        // Transient mini OSD: kind/value/target plus high-resolution
+        // timestamps (microseconds from QueryPerformanceCounter) driving the
+        // crossfade and auto-dismiss so the fade stays smooth across 8 ms
+        // animation-pump ticks.
         core::IdleOsdKind idleOsdKind_{ core::IdleOsdKind::None };
         float idleOsdValue_{ 0.0f };
         float idleOsdTarget_{ 0.0f };
         int idleOsdPercent_{ 0 };
-        ULONGLONG idleOsdShownAt_{ 0 };
-        ULONGLONG idleOsdLastChange_{ 0 };
+        uint64_t idleOsdShownAtUs_{ 0 };
+        uint64_t idleOsdLastChangeUs_{ 0 };
+        uint64_t lastOsdRenderUs_{ 0 };
         // Baseline for deciding whether a quick-settings notification is a
         // real change (and which OSD to show).
         system::QuickSettingsState lastQuickSettings_{};

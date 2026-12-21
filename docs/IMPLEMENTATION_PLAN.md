@@ -270,7 +270,10 @@ Aplikasi Win32 kosong yang buildable dan runnable. Belum ada Dynamic Island.
   me-render ulang hanya ketika menit berganti. Baterai ditambahkan
   menyusul: persen + ikon baterai minimalis di kanan jam (hijau saat
   charging, merah ≤20%), diperbarui juga saat persen/status berubah; tanpa
-  baterai fisik, jam kembali tampil terpusat sendirian. Animasi idle
+  baterai fisik (`BATTERY_FLAG_NO_BATTERY` dari `GetSystemPowerStatus`),
+  jam kembali tampil terpusat sendirian. Laptop tetap menampilkan baterai
+  meskipun tersambung AC; desktop tanpa baterai tidak pernah menampilkan
+  ikon maupun baris baterai. Animasi idle
   menyusul: bolt berdenyut + shimmer bergerak saat charging (termasuk
   plugged-in 100% yang bit charging-nya dilepas Windows), breathing
   lambat saat discharging, kedip merah saat ≤20%, dan titik dua jam
@@ -287,7 +290,8 @@ Aplikasi Win32 kosong yang buildable dan runnable. Belum ada Dynamic Island.
 - Panel idle (setelah Phase 8): klik pill idle membuka mode `IdlePanel`
   seukuran Expanded — kalender mini bulan berjalan (hari pertama dari
   locale pengguna, hari ini di-highlight), jam/tanggal, persen baterai +
-  status charging atau estimasi sisa waktu (`BatteryLifeTime`), dan empat
+  status charging atau estimasi sisa waktu (`BatteryLifeTime`, hanya bila
+  perangkat punya baterai), dan empat
   chip toggle cepat: Wi-Fi, Bluetooth, Airplane, Dark theme.
   `QuickSettingsService` (`src/system/`) menjalankan enumerasi dan toggle
   radio WinRT sebagai coroutine `fire_and_forget` di STA thread UI (tidak
@@ -331,21 +335,44 @@ Aplikasi Win32 kosong yang buildable dan runnable. Belum ada Dynamic Island.
   spawn dari objek kelas biasa selalu gagal. Selama panel terbuka, state
   dibaca ulang tiap detik oleh timer jam sehingga perubahan brightness
   eksternal (FN/Wi-Fi slider Windows) ikut tersinkron ke slider.
-- Mini OSD idle (setelah Phase 8): perubahan volume, mute, atau brightness
-  saat island dalam mode Idle memunculkan OSD singkat di dalam pill —
-  ikon speaker/sun (U+E767/U+E706, mute memakai U+E74F) + trek + persen —
-  lalu crossfade kembali ke jam setelah ~1,3 dtk tanpa perubahan. Jam
-  memudar keluar bersamaan (draw clock diberi parameter opacity) dan isi
-  OSD memakai transform yang dikomposisikan dengan transform DPI/margin
-  yang sudah ada, bukan menggantikannya. Volume/mute memakai callback
-  WASAPI yang sudah ada sehingga tampil seketika; brightness tidak punya
-  event, jadi worker WMI yang sama kini melakukan polling baca tiap 300 ms
-  hanya selama pill idle terlihat (`SetBrightnessMonitoring`) dan hanya
-  memposting notifikasi saat nilai berubah (wParam alasan
-  `QuickSettingsNotify`), sehingga tidak ada WMI di UI thread. Nilai
-  dibulatkan ke persen dan dianimasikan halus (frame 16 ms) hanya selama
-  fade/hold; setelah OSD hilang animation pump berhenti lagi. Panel dan
-  chip radio tetap memakai alur refresh penuh seperti sebelumnya.
+- Mini OSD idle & compact (setelah Phase 8): perubahan volume, mute, atau
+  brightness saat island dalam mode Idle maupun Compact memunculkan OSD
+  full-pill yang mengisi seluruh tinggi dan bentuk kapsul sesuai persentase
+  — ikon speaker/sun (U+E767/U+E706, mute memakai U+E74F dengan isian
+  abu-abu redup) + persen — dengan *dual-pass clip inversion* agar teks dan
+  ikon otomatis gelap di atas isian terang dan terang di atas sisi hitam,
+  lalu crossfade kembali ke jam atau media compact setelah ~1,3 dtk tanpa
+  perubahan. Volume/mute memakai callback WASAPI yang sudah ada sehingga
+  tampil seketika; brightness tidak punya event, jadi worker WMI yang sama
+  melakukan polling baca tiap 300 ms hanya selama pill Idle atau Compact
+  terlihat (`SetBrightnessMonitoring`) dan hanya memposting notifikasi saat
+  nilai berubah (wParam alasan `QuickSettingsNotify`), sehingga tidak ada
+  WMI di UI thread. Nilai dibulatkan ke persen dan dianimasikan halus
+  (frame 16 ms) hanya selama fade/hold; setelah OSD hilang animation pump
+  berhenti lagi (di mode Idle). Panel dan chip radio tetap memakai alur
+  refresh penuh seperti sebelumnya.
+- OSD charger (ditambahkan setelahnya): perangkat dengan baterai
+  menampilkan OSD full-pill saat charger dicabut/dicolok — `ACLineStatus`
+  dibandingkan dengan baseline lewat `BatteryInfo.pluggedIn`. Perubahan
+  datang seketika dari `WM_POWERBROADCAST` (`PBT_APMPOWERSTATUSCHANGE`)
+  dengan timer idle 1 dtk sebagai fallback. Saat dicolok (*Charging*):
+  isian hijau `#65D98B` meluncur kiri → kanan dari `0%` ke persen baterai
+  (420 ms ease-out cubic) diikuti shimmer lembut, dengan ikon petir U+E945
+  + label "Charging" + persen. Saat dicabut (*On battery*): overlay hijau
+  menyurut kanan → kiri (460 ms) menyingkap isian level baterai putih (atau
+  merah `#F87171` bila ≤20%), dengan ikon baterai U+E83F + label "On
+  battery" + persen (`--%` bila tidak diketahui). Keduanya memakai inversi
+  kontras otomatis yang sama dengan volume/brightness. OSD juga tampil di
+  mode Compact saat lagu diputar: artwork + equalizer memudar keluar
+  memakai satu layer opacity dan digambar ulang di bawah OSD saat fade-out,
+  lalu dilewati total ketika OSD sudah menutup penuh supaya frame tetap
+  ringan. Perubahan saat Expanded/panel aktif hanya memperbarui baseline
+  tanpa memunculkan OSD, dan desktop tanpa baterai tidak pernah
+  menampilkannya. Animasi OSD memakai timestamp mikrodetik
+  `QueryPerformanceCounter` dengan easing smoothstep (fade-in 140 ms, hold
+  1,3 dtk, fade-out 220 ms) dan pacing 60 fps berbasis waktu, sehingga
+  alpha tidak terkuantisasi oleh resolusi kasar `GetTickCount64`; jadwal
+  waveform 33 ms dilewati selama OSD Compact aktif agar frame tidak dobel.
 - Redesign media minimalis (setelah Phase 8): judul/artis tidak lagi
   ditampilkan pada pill compact; compact hanya artwork + bar frekuensi
   yang berkelompok rapi di tengah (tidak menyebar ke tepi). Menekan pill

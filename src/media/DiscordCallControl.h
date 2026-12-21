@@ -3,6 +3,8 @@
 #include <windows.h>
 
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 
 namespace aether::media
@@ -20,9 +22,10 @@ namespace aether::media
 
     // Controls a Discord voice call through the accessibility tree that the
     // desktop client publishes: ends the call through the "Disconnect" button
-    // and toggles the "Mute" / "Deafen" buttons in place. UI Automation calls
-    // are cross-process and can block, so all work runs on a short-lived
-    // worker thread and never stalls the island's UI thread.
+    // and toggles the "Mute" / "Deafen" buttons in place. All UI Automation
+    // work runs on a single persistent background worker thread with cached
+    // COM/UIA objects so periodic refreshes never spawn threads or stall the
+    // island's UI thread.
     class DiscordCallControl final
     {
     public:
@@ -38,7 +41,10 @@ namespace aether::media
         // the newest state is available through State().
         void SetNotifyWindow(HWND window, UINT message) noexcept;
 
-        // Each returns false when another request is still running.
+        // Stops the persistent worker cleanly before window destruction.
+        void Stop();
+
+        // User actions take priority over coalesced background refreshes.
         bool RequestEndCall();
         bool RequestToggleMute();
         bool RequestToggleDeafen();
@@ -50,14 +56,16 @@ namespace aether::media
     private:
         enum class Command
         {
+            None,
             EndCall,
             ToggleMute,
             ToggleDeafen,
             Refresh
         };
 
+        void EnsureWorkerStarted();
         bool Request(Command command);
-        void RunRequest(Command command);
+        void WorkerMain();
         void PublishState(
             bool valid,
             bool connected,
@@ -65,10 +73,15 @@ namespace aether::media
             bool deafened) noexcept;
         void PostNotification() noexcept;
 
-        HWND notifyWindow_{ nullptr };
-        UINT notifyMessage_{ 0 };
+        std::atomic<HWND> notifyWindow_{ nullptr };
+        std::atomic<UINT> notifyMessage_{ 0 };
+
+        std::mutex mutex_;
+        std::condition_variable condition_;
         std::thread worker_;
-        std::atomic<bool> busy_{ false };
+        Command pendingAction_{ Command::None };
+        bool refreshRequested_{ false };
+        bool stopping_{ false };
         std::atomic<unsigned> state_{ 0 };
     };
 }

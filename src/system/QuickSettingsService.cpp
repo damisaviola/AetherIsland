@@ -33,9 +33,9 @@ namespace
     constexpr wchar_t kPersonalizeKey[] =
         L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
 
-    // While the idle pill is visible the worker re-reads brightness this
-    // often (on its own thread) so external FN/slider changes surface
-    // quickly without ever touching the UI thread.
+    // While the idle or compact pill is visible the worker re-reads
+    // brightness this often (on its own thread) so external FN/slider
+    // changes surface quickly without ever touching the UI thread.
     constexpr ULONGLONG kBrightnessPollMs = 300;
 
     bool ReadDarkTheme()
@@ -140,12 +140,11 @@ namespace aether::system::detail
         std::vector<winrt::event_token> bluetoothTokens{};
         std::vector<winrt::event_token> mobileBroadbandTokens{};
 
-        // Volume (WASAPI endpoint) and brightness (WMI) plumbing. The
-        // endpoint callback only posts the notify message; all state reads
-        // happen on the UI thread in RefreshAsync.
+        // Volume (WASAPI endpoint) plumbing. Brightness WMI lives strictly on
+        // the dedicated worker thread so the UI STA thread never blocks on a
+        // synchronous DCOM round-trip.
         Microsoft::WRL::ComPtr<IAudioEndpointVolume> volumeEndpoint{};
         Microsoft::WRL::ComPtr<IAudioEndpointVolumeCallback> volumeCallback{};
-        Microsoft::WRL::ComPtr<IWbemServices> wbemServices{};
         bool volumeInitAttempted{ false };
         int lastPublishedVolumePercent{ -1 };
         bool lastPublishedMuted{ false };
@@ -167,6 +166,7 @@ namespace aether::system::detail
         // Periodic readback for external brightness changes (FN keys, the
         // Windows slider). Written by the worker, read by the UI thread.
         std::atomic<int> observedBrightness{ -1 };
+        std::atomic_bool brightnessEverRead{ false };
         std::atomic_bool brightnessMonitoring{ false };
 
         [[nodiscard]] static unsigned Pack(const QuickSettingsState& value) noexcept
@@ -462,15 +462,6 @@ namespace aether::system
             return services;
         }
 
-        bool EnsureWbemServices(Impl& impl)
-        {
-            if (!impl.wbemServices)
-            {
-                impl.wbemServices = ConnectWbemServices();
-            }
-            return impl.wbemServices != nullptr;
-        }
-
         int QueryBrightness(IWbemServices* services)
         {
             if (services == nullptr)
@@ -524,15 +515,6 @@ namespace aether::system
             }
             ::VariantClear(&value);
             return std::clamp(result, -1, 100);
-        }
-
-        int ReadBrightness(Impl& impl)
-        {
-            if (!EnsureWbemServices(impl))
-            {
-                return -1;
-            }
-            return QueryBrightness(impl.wbemServices.Get());
         }
 
         // Runs only on the brightness worker thread (its own MTA apartment
@@ -710,6 +692,23 @@ namespace aether::system
             bool loggedFailure = false;
             bool wasMonitoring = false;
             int lastObserved = -1;
+
+            // Seed brightness once on the worker so the UI thread never runs
+            // a synchronous WMI query at startup or while IdlePanel is open.
+            if (services)
+            {
+                const int initial = QueryBrightness(services.Get());
+                if (initial >= 0)
+                {
+                    impl->observedBrightness.store(
+                        initial, std::memory_order_release);
+                    impl->brightnessEverRead.store(
+                        true, std::memory_order_release);
+                    lastObserved = initial;
+                    impl->PostNotify(QuickSettingsNotify::General);
+                }
+            }
+
             while (true)
             {
                 int value = -1;
@@ -820,6 +819,9 @@ namespace aether::system
                     if (applied)
                     {
                         loggedFailure = false;
+                        impl->observedBrightness.store(
+                            value, std::memory_order_release);
+                        lastObserved = value;
                     }
                     continue;
                 }
@@ -934,8 +936,13 @@ namespace aether::system
 
                 next.darkTheme = ReadDarkTheme();
                 ReadVolumeInto(impl, next);
-                next.brightness = ReadBrightness(*impl);
-                next.brightnessAvailable = next.brightness >= 0;
+                const int observed =
+                    impl->observedBrightness.load(std::memory_order_acquire);
+                if (observed >= 0)
+                {
+                    next.brightness = observed;
+                    next.brightnessAvailable = true;
+                }
                 impl->state = next;
                 aether::utils::Logger::Instance().Info(
                     L"Quick settings refreshed: wifi=" +
@@ -1148,16 +1155,14 @@ namespace aether::system
         }
 
         QuickSettingsState next = impl_->state;
+        next.darkTheme = ReadDarkTheme();
         ReadVolumeInto(impl_, next);
-        if (impl_->brightnessMonitoring.load(std::memory_order_acquire))
+        const int observed =
+            impl_->observedBrightness.load(std::memory_order_acquire);
+        if (observed >= 0)
         {
-            const int observed =
-                impl_->observedBrightness.load(std::memory_order_acquire);
-            if (observed >= 0)
-            {
-                next.brightness = observed;
-                next.brightnessAvailable = true;
-            }
+            next.brightness = observed;
+            next.brightnessAvailable = true;
         }
         impl_->state = next;
         // No publish here: the caller reads State() immediately, and posting
@@ -1173,20 +1178,17 @@ namespace aether::system
         }
 
         // Never poll on machines whose panel does not expose a brightness
-        // value; the first refresh decides availability.
-        const bool effective = enabled && impl_->state.brightnessAvailable;
+        // value; the worker's initial read decides availability.
+        const bool available =
+            impl_->state.brightnessAvailable ||
+            impl_->brightnessEverRead.load(std::memory_order_acquire);
+        const bool effective = enabled && available;
         if (impl_->brightnessMonitoring.exchange(
                 effective, std::memory_order_acq_rel) == effective)
         {
             return;
         }
 
-        if (effective)
-        {
-            // Discard any stale reading from an earlier monitoring period;
-            // the first poll becomes the new baseline.
-            impl_->observedBrightness.store(-1, std::memory_order_release);
-        }
         impl_->brightnessCondVar.notify_all();
     }
 

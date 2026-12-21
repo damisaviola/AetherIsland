@@ -13,9 +13,9 @@ Transport Controls (SMTC) sessions — without opening the player app.
 
 | File | Description |
 | --- | --- |
-| `AetherIsland-v1.2.0-win-x64.exe` | Standalone portable build. Run `AetherIsland.exe`. |
-| `AetherIsland-v1.2.0-win-x64.zip` | Portable build with README. Extract it and run `AetherIsland.exe`. |
-| `AetherIsland-v1.2.0-win-x64.msix` | Unsigned MSIX package, for testing only. |
+| `AetherIsland-v1.3.0-win-x64.exe` | Standalone portable build. Run `AetherIsland.exe`. |
+| `AetherIsland-v1.3.0-win-x64.zip` | Portable build with README. Extract it and run `AetherIsland.exe`. |
+| `AetherIsland-v1.3.0-win-x64.msix` | Unsigned MSIX package, for testing only. |
 
 Downloads are available on the
 [Releases](https://github.com/damisaviola/AetherIsland/releases) page.
@@ -27,12 +27,14 @@ Requires **Windows 11 x64**.
 
 ## Key Features
 
-- **Three island states** — idle (clock glyph + time + battery), compact
-  (artwork + frequency bars), and expanded (media details + controls).
+- **Three island states** — idle (clock glyph + time, plus a battery readout
+  on devices that have a battery), compact (artwork + frequency bars), and
+  expanded (media details + controls).
 - **Idle panel** — clicking the idle pill opens a detail panel at the
   expanded size: a mini calendar of the current month (locale-aware first
   weekday, today highlighted), the time and date, battery percent with
-  charging state or estimated runtime left, and four quick-toggle chips —
+  charging state or estimated runtime left on devices with a battery (hidden
+  on desktops without one), and four quick-toggle chips —
   Wi-Fi, Bluetooth, Airplane mode, and Dark theme. Radio states are read
   back from Windows after every toggle (and refreshed on external changes
   via radio events), so the chips always show the real state; unavailable
@@ -47,13 +49,23 @@ Requires **Windows 11 x64**.
   with no input lag; releasing a slider reads the authoritative value
   back from the system.
 - **Inline mini OSD** — when volume, mute, or brightness changes while the
-  island is idle, the pill crossfades from the clock to a transient
-  icon + track + percentage readout, then fades back after a short hold.
-  Volume and mute ride the WASAPI change callback; brightness is polled by
-  the existing WMI worker every 300 ms *only while idle*, so FN keys and the
-  Windows slider sync without touching the UI thread. Fades, a tiny scale,
-  and smoothed bar motion run on the normal animation pump, which parks
-  itself again once the OSD is gone.
+  island is idle or showing the compact media pill, the pill crossfades to
+  a full-pill fill (edge-to-edge level bar with automatic dark/light
+  contrast inversion on the icon and percentage), then fades back after a
+  short hold. Volume and mute ride the WASAPI change callback; brightness
+  is polled by the existing WMI worker every 300 ms *only while the idle or
+  compact pill is visible*, so FN keys and the Windows slider sync without
+  touching the UI thread. On devices with a battery, plugging or unplugging
+  the charger uses the same full-pill OSD — plugging in surges a green
+  charging fill left-to-right up to the current battery level with a soft
+  shimmer (*Charging* + percentage), while unplugging drains the green
+  overlay right-to-left to reveal the remaining battery level (*On battery*
+  + percentage, red at ≤20%) — triggered instantly by the Windows
+  power-status broadcast (with the idle timer as a fallback). While a song
+  is playing in compact mode, artwork and equalizer fade out underneath the
+  OSD and back in afterward; fades and sweeps run on high-resolution timing
+  with smooth easing at ~60 fps, and the hidden compact content is skipped
+  so the animation stays light.
 - **Real-time SMTC media** — title, artist, album, artwork, timeline, and
   playback status follow the active Windows session.
 - **Transport controls** — previous, play/pause, next, plus seek by clicking
@@ -62,25 +74,30 @@ Requires **Windows 11 x64**.
   spectrum via WASAPI loopback + FFT. During voice calls the bars switch to
   the default communications microphone, so they react to your own voice
   (like Discord's in-call meter) and stay flat/grey while muted.
-- **Voice call UI** — participant/channel name, call timer, microphone and
-  deafen controls via SMTC sessions or Discord detection, plus an end-call
-  button drawn from `assets/icons/end-call-icon.png`. For Discord voice
-  calls, all three call controls act on the client's own voice-panel buttons
-  through UI Automation (end call presses *Disconnect*; mute/deafen toggle
-  the *Mute* / *Deafen* buttons in place — no synthetic keyboard shortcuts,
-  so no stray terminal windows). The island reads Discord's real
-  mute/deafen state back (on toggle and on a ~1 s poll while in a call,
-  ~3 s otherwise) and syncs its icons to it; the presence of the *Disconnect*
-  button also detects a voice connection directly, so even a silent call
-  (no audio flowing) shows the call UI.
-- **Hover tooltips** — hovering any expanded control shows a small label
-  naming the action (Previous, Play/Pause, Next, Mute/Unmute,
-  Deafen/Undeafen, End call).
-- **Instant animations** — state transitions are driven by a dedicated
-  8 ms high-resolution waitable timer (instead of the ~15.6 ms system
-  `WM_TIMER` tick), start moving on the same click that triggers them, and
-  reuse a grow-only layered surface, so expanding, collapsing, and hover
-  feedback feel immediate.
+- **Apple Split Dynamic Island (multi-activity)** — when a voice call
+  (Discord, Zoom, Teams, etc.) and music playback run at the same time,
+  the island splits into a centered main pill plus a detached circular
+  satellite bubble on the right showing the second activity (album artwork
+  or pulsing call orb). Clicking the bubble switches focus and morphs
+  smoothly between Call controls and Music controls in one click; right-
+  clicking the pill opens Control Center (`IdlePanel`) at any time while
+  keeping the live call or song in the floating satellite bubble.
+- **Apple-style Voice Call UI** — redesigned compact call pill (glowing
+  green call badge, live indicator dot, tabular call timer, and 6-bar
+  spectral equalizer) and expanded call card (glossy Discord Blurple orb
+  with dual speaking ripples, 3-bar signal strength + status eyebrow,
+  server + channel metadata, recessed 7-bar spectral equalizer pill, and
+  three symmetrical Apple-glass action pills for Mute, Deafen, and End
+  Call with SF-Symbols-style cutout icons). For Discord voice calls, all
+  three controls act directly on Discord's voice-panel buttons via a
+  persistent UI Automation worker thread (no synthetic keyboard shortcuts),
+  reading back authoritative mute/deafen/connected state.
+- **Smooth, featherweight animations** — transitions and waveform physics
+  run on microsecond `QueryPerformanceCounter` timing driven by an 8 ms
+  high-resolution waitable timer, cached Direct2D geometries/brushes
+  (eliminating per-frame allocations and settled offscreen layers), zero-
+  allocation FFT buffers, and automatic idle redraw skipping during silent
+  stretches of a call.
 - **Tray menu** — Idle/Compact/Expanded previews, *Start with Windows*
   autostart toggle, and Exit.
 - **Native and lightweight** — Win32 + Direct2D/DirectWrite, never steals
@@ -117,9 +134,11 @@ Run `AetherIsland.exe`. The island follows the active media session:
 
 | Action | Result |
 | --- | --- |
-| Click the pill | Toggle compact ↔ expanded |
+| Click the pill | Toggle compact ↔ expanded (or open Control Center from idle) |
+| Click the satellite bubble | Switch focus & expand the secondary activity (Call ↔ Music) |
+| Right-click the pill | Toggle Control Center (`IdlePanel`) anytime |
 | Click/drag the progress bar | Seek to a position |
-| Right-click the tray icon | Idle/Compact/Expanded menu, autostart, Exit |
+| Right-click the tray icon | Idle/Compact/Expanded/Control Center menu, autostart, Exit |
 | Double-click the tray icon | Quit the application |
 
 Application logs are written to `%LOCALAPPDATA%\AetherIsland\AetherIsland.log`.
@@ -173,6 +192,6 @@ MSBuild/MSVC**. No external package dependencies.
 
 ## Status
 
-Version `1.2.0` — all development phases (1–8) are complete, including MSIX
+Version `1.3.0` — all development phases (1–8) are complete, including MSIX
 packaging and performance validation. Implementation details are available
 in [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md).

@@ -47,6 +47,9 @@ namespace aether::rendering
         RectF brightnessSlider{};
         RectF volumeIcon{};
         RectF brightnessIcon{};
+        // Detached circular satellite bubble for a second concurrent activity
+        // (Apple Split Dynamic Island). Positioned to the right of `capsule`.
+        RectF secondaryBubble{};
         float cornerRadius{};
         bool showArtwork{ false };
         bool showText{ false };
@@ -54,9 +57,20 @@ namespace aether::rendering
         bool showProgress{ false };
         bool showControls{ false };
         bool showIdlePanel{ false };
+        bool showSecondaryBubble{ false };
+
+        [[nodiscard]] float TotalWidth() const noexcept
+        {
+            return showSecondaryBubble && secondaryBubble.right > capsule.right
+                ? secondaryBubble.right - capsule.left
+                : capsule.Width();
+        }
     };
 
     // All geometry is expressed in device-independent pixels (96 DPI baseline)
     // relative to the capsule origin.
-    [[nodiscard]] IslandLayout ComputeIslandLayout(core::IslandMode mode);
+    [[nodiscard]] IslandLayout ComputeIslandLayout(
+        core::IslandMode mode,
+        bool callMode = false,
+        bool hasSecondaryBubble = false);
 }

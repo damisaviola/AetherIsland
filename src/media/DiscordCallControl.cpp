@@ -125,14 +125,17 @@ namespace
         return root;
     }
 
-    // Finds a button whose accessible name matches any of the supplied names.
-    // Discord renames its toggles when they are on ("Mute" -> "Unmute"), so
-    // callers pass both spellings.
-    ComPtr<IUIAutomationElement> FindButton(
+    // Builds a reusable UIA button condition matching any of the supplied
+    // accessible names so periodic polls avoid reallocating COM/BSTR trees.
+    ComPtr<IUIAutomationCondition> BuildButtonCondition(
         IUIAutomation* automation,
-        IUIAutomationElement* root,
         std::initializer_list<const wchar_t*> names)
     {
+        if (automation == nullptr)
+        {
+            return nullptr;
+        }
+
         ComPtr<IUIAutomationCondition> nameCondition;
         for (const wchar_t* name : names)
         {
@@ -203,24 +206,22 @@ namespace
             return nullptr;
         }
 
-        ComPtr<IUIAutomationElement> button;
-        if (FAILED(root->FindFirst(
-                TreeScope_Descendants,
-                buttonCondition.Get(),
-                button.GetAddressOf())) ||
-            !button)
-        {
-            return nullptr;
-        }
-
-        return button;
+        return buttonCondition;
     }
 
     // Discord renders its UI inside a Chromium surface, which publishes an
     // accessibility tree (including the voice panel buttons) once a UI
     // Automation client connects.
-    bool InvokeDisconnectOnWindow(IUIAutomation* automation, HWND window)
+    bool InvokeDisconnectOnWindow(
+        IUIAutomation* automation,
+        IUIAutomationCondition* disconnectCondition,
+        HWND window)
     {
+        if (disconnectCondition == nullptr)
+        {
+            return false;
+        }
+
         const ComPtr<IUIAutomationElement> root =
             ElementForWindow(automation, window);
         if (!root)
@@ -228,9 +229,12 @@ namespace
             return false;
         }
 
-        const ComPtr<IUIAutomationElement> button =
-            FindButton(automation, root.Get(), { L"Disconnect" });
-        if (!button)
+        ComPtr<IUIAutomationElement> button;
+        if (FAILED(root->FindFirst(
+                TreeScope_Descendants,
+                disconnectCondition,
+                button.GetAddressOf())) ||
+            !button)
         {
             return false;
         }
@@ -300,83 +304,15 @@ namespace
         ComPtr<IUIAutomationElement> deafen;
     };
 
-    // Resolves the whole voice panel in a single tree walk. Discord's panel
-    // always has Mute/Deafen buttons while logged in, but the Disconnect
-    // button only exists while connected to a voice channel, which makes it a
-    // reliable "is in a call" signal even when the call is silent.
+    // Resolves the whole voice panel in a single tree walk using the cached
+    // condition. Discord's panel always has Mute/Deafen buttons while logged
+    // in, but Disconnect only exists while connected to a voice channel.
     PanelButtons FindPanelButtons(
-        IUIAutomation* automation,
-        IUIAutomationElement* root)
+        IUIAutomationElement* root,
+        IUIAutomationCondition* panelCondition)
     {
         PanelButtons buttons;
-        if (automation == nullptr || root == nullptr)
-        {
-            return buttons;
-        }
-
-        ComPtr<IUIAutomationCondition> nameCondition;
-        for (const wchar_t* name :
-            { L"Disconnect", L"Mute", L"Unmute", L"Deafen", L"Undeafen" })
-        {
-            VARIANT nameValue;
-            ::VariantInit(&nameValue);
-            nameValue.vt = VT_BSTR;
-            nameValue.bstrVal = ::SysAllocString(name);
-            if (nameValue.bstrVal == nullptr)
-            {
-                return buttons;
-            }
-
-            ComPtr<IUIAutomationCondition> single;
-            const HRESULT result = automation->CreatePropertyCondition(
-                UIA_NamePropertyId, nameValue, single.GetAddressOf());
-            ::VariantClear(&nameValue);
-            if (FAILED(result) || !single)
-            {
-                return buttons;
-            }
-
-            if (!nameCondition)
-            {
-                nameCondition = single;
-                continue;
-            }
-
-            ComPtr<IUIAutomationCondition> combined;
-            if (FAILED(automation->CreateOrCondition(
-                    nameCondition.Get(),
-                    single.Get(),
-                    combined.GetAddressOf())) ||
-                !combined)
-            {
-                return buttons;
-            }
-
-            nameCondition = combined;
-        }
-
-        VARIANT typeValue;
-        ::VariantInit(&typeValue);
-        typeValue.vt = VT_I4;
-        typeValue.lVal = UIA_ButtonControlTypeId;
-
-        ComPtr<IUIAutomationCondition> typeCondition;
-        if (!nameCondition ||
-            FAILED(automation->CreatePropertyCondition(
-                UIA_ControlTypePropertyId,
-                typeValue,
-                typeCondition.GetAddressOf())) ||
-            !typeCondition)
-        {
-            return buttons;
-        }
-
-        ComPtr<IUIAutomationCondition> buttonCondition;
-        if (FAILED(automation->CreateAndCondition(
-                nameCondition.Get(),
-                typeCondition.Get(),
-                buttonCondition.GetAddressOf())) ||
-            !buttonCondition)
+        if (root == nullptr || panelCondition == nullptr)
         {
             return buttons;
         }
@@ -384,7 +320,7 @@ namespace
         ComPtr<IUIAutomationElementArray> elements;
         if (FAILED(root->FindAll(
                 TreeScope_Descendants,
-                buttonCondition.Get(),
+                panelCondition,
                 elements.GetAddressOf())) ||
             !elements)
         {
@@ -426,6 +362,7 @@ namespace
 
     bool ReadPanelStateOnWindow(
         IUIAutomation* automation,
+        IUIAutomationCondition* panelCondition,
         HWND window,
         PanelState& state)
     {
@@ -436,7 +373,7 @@ namespace
             return false;
         }
 
-        const PanelButtons buttons = FindPanelButtons(automation, root.Get());
+        const PanelButtons buttons = FindPanelButtons(root.Get(), panelCondition);
         if (!buttons.disconnect && !buttons.mute && !buttons.deafen)
         {
             return false;
@@ -456,6 +393,7 @@ namespace
 
     bool TogglePanelButtonOnWindow(
         IUIAutomation* automation,
+        IUIAutomationCondition* panelCondition,
         HWND window,
         bool deafenButton,
         PanelState& state,
@@ -468,7 +406,7 @@ namespace
             return false;
         }
 
-        const PanelButtons buttons = FindPanelButtons(automation, root.Get());
+        const PanelButtons buttons = FindPanelButtons(root.Get(), panelCondition);
         IUIAutomationElement* target =
             deafenButton ? buttons.deafen.Get() : buttons.mute.Get();
         if (target == nullptr)
@@ -496,14 +434,14 @@ namespace
         }
 
         // Discord re-renders the audio buttons when their state changes, which
-        // invalidates previously obtained elements. Re-resolve them for each
-        // poll; the walk is still cheap compared to the old panel lookup.
-        for (int attempt = 0; attempt < 10; ++attempt)
+        // invalidates previously obtained elements. Poll briefly with the
+        // cached condition to confirm the authoritative state.
+        for (int attempt = 0; attempt < 6; ++attempt)
         {
-            ::Sleep(40);
+            ::Sleep(55);
 
             PanelState current{};
-            if (!ReadPanelStateOnWindow(automation, window, current))
+            if (!ReadPanelStateOnWindow(automation, panelCondition, window, current))
             {
                 continue;
             }
@@ -525,16 +463,30 @@ namespace aether::media
 {
     DiscordCallControl::~DiscordCallControl()
     {
-        if (worker_.joinable())
-        {
-            worker_.join();
-        }
+        Stop();
     }
 
     void DiscordCallControl::SetNotifyWindow(HWND window, UINT message) noexcept
     {
-        notifyWindow_ = window;
-        notifyMessage_ = message;
+        notifyWindow_.store(window, std::memory_order_release);
+        notifyMessage_.store(message, std::memory_order_release);
+    }
+
+    void DiscordCallControl::Stop()
+    {
+        notifyWindow_.store(nullptr, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+            pendingAction_ = Command::None;
+            refreshRequested_ = false;
+        }
+        condition_.notify_all();
+
+        if (worker_.joinable())
+        {
+            worker_.join();
+        }
     }
 
     bool DiscordCallControl::RequestEndCall()
@@ -569,37 +521,68 @@ namespace aether::media
         return state;
     }
 
-    bool DiscordCallControl::Request(Command command)
+    void DiscordCallControl::EnsureWorkerStarted()
     {
-        bool expected = false;
-        if (!busy_.compare_exchange_strong(expected, true))
-        {
-            return false;
-        }
-
         if (worker_.joinable())
         {
-            worker_.join();
+            return;
         }
 
+        stopping_ = false;
         try
         {
-            worker_ = std::thread([this, command]()
+            worker_ = std::thread([this]()
             {
-                RunRequest(command);
-                busy_.store(false, std::memory_order_release);
+                WorkerMain();
             });
         }
         catch (...)
         {
-            busy_.store(false, std::memory_order_release);
-            return false;
+            utils::Logger::Instance().Warning(
+                L"Failed to start the Discord UI Automation worker thread.");
+        }
+    }
+
+    bool DiscordCallControl::Request(Command command)
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stopping_)
+            {
+                return false;
+            }
+
+            EnsureWorkerStarted();
+            if (!worker_.joinable())
+            {
+                return false;
+            }
+
+            if (command == Command::Refresh)
+            {
+                // Coalesce refreshes and skip if an interactive action is
+                // already queued (the action itself publishes fresh state).
+                if (refreshRequested_ || pendingAction_ != Command::None)
+                {
+                    return true;
+                }
+                refreshRequested_ = true;
+            }
+            else
+            {
+                if (pendingAction_ != Command::None)
+                {
+                    return false;
+                }
+                pendingAction_ = command;
+            }
         }
 
+        condition_.notify_one();
         return true;
     }
 
-    void DiscordCallControl::RunRequest(Command command)
+    void DiscordCallControl::WorkerMain()
     {
         const HRESULT comResult = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         const bool comInitialized = SUCCEEDED(comResult);
@@ -608,11 +591,10 @@ namespace aether::media
             return;
         }
 
-        bool performed = false;
-        PanelState panel{};
-        std::wstring toggledButton;
-
         ComPtr<IUIAutomation> automation;
+        ComPtr<IUIAutomationCondition> panelCondition;
+        ComPtr<IUIAutomationCondition> disconnectCondition;
+
         if (SUCCEEDED(::CoCreateInstance(
                 __uuidof(CUIAutomation),
                 nullptr,
@@ -621,50 +603,103 @@ namespace aether::media
                 reinterpret_cast<void**>(automation.GetAddressOf()))) &&
             automation)
         {
-            std::vector<HWND> windows;
+            panelCondition = BuildButtonCondition(
+                automation.Get(),
+                { L"Disconnect", L"Mute", L"Unmute", L"Deafen", L"Undeafen" });
+            disconnectCondition = BuildButtonCondition(
+                automation.Get(),
+                { L"Disconnect" });
+        }
+
+        std::vector<HWND> windows;
+        for (;;)
+        {
+            Command command = Command::None;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                condition_.wait(lock, [this]()
+                {
+                    return stopping_ ||
+                        pendingAction_ != Command::None ||
+                        refreshRequested_;
+                });
+
+                if (stopping_)
+                {
+                    break;
+                }
+
+                if (pendingAction_ != Command::None)
+                {
+                    command = pendingAction_;
+                    pendingAction_ = Command::None;
+                    refreshRequested_ = false;
+                }
+                else if (refreshRequested_)
+                {
+                    command = Command::Refresh;
+                    refreshRequested_ = false;
+                }
+            }
+
+            if (command == Command::None)
+            {
+                continue;
+            }
+
+            windows.clear();
             ::EnumWindows(
                 &CollectDiscordWindows,
                 reinterpret_cast<LPARAM>(&windows));
 
+            bool performed = false;
+            PanelState panel{};
+            std::wstring toggledButton;
+
             if (command == Command::Refresh)
             {
-                bool anyRead = false;
-                PanelState fallback{};
-                for (HWND window : windows)
+                if (windows.empty())
                 {
-                    PanelState current{};
-                    if (!ReadPanelStateOnWindow(
-                            automation.Get(), window, current))
-                    {
-                        continue;
-                    }
-
-                    anyRead = true;
-                    fallback = current;
-                    if (current.connected)
-                    {
-                        panel = current;
-                        performed = true;
-                        break;
-                    }
-                }
-
-                if (!performed && anyRead)
-                {
-                    // Discord is running but not connected to a voice channel.
-                    panel = fallback;
-                    performed = true;
-                }
-                else if (!performed && windows.empty())
-                {
-                    // No Discord window at all: clear any call state the
-                    // island synthesized from an earlier session.
+                    // No Discord window at all: skip UI Automation completely
+                    // and clear any stale call state.
                     panel.valid = true;
                     panel.connected = false;
                     performed = true;
                 }
+                else if (automation && panelCondition)
+                {
+                    bool anyRead = false;
+                    PanelState fallback{};
+                    for (HWND window : windows)
+                    {
+                        PanelState current{};
+                        if (!ReadPanelStateOnWindow(
+                                automation.Get(),
+                                panelCondition.Get(),
+                                window,
+                                current))
+                        {
+                            continue;
+                        }
+
+                        anyRead = true;
+                        fallback = current;
+                        if (current.connected)
+                        {
+                            panel = current;
+                            performed = true;
+                            break;
+                        }
+                    }
+
+                    if (!performed && anyRead)
+                    {
+                        panel = fallback;
+                        performed = true;
+                    }
+                }
             }
-            else
+            else if (automation)
             {
                 for (HWND window : windows)
                 {
@@ -672,19 +707,32 @@ namespace aether::media
                     {
                     case Command::EndCall:
                         performed = InvokeDisconnectOnWindow(
-                            automation.Get(), window);
+                            automation.Get(),
+                            disconnectCondition.Get(),
+                            window);
                         break;
 
                     case Command::ToggleMute:
                         performed = TogglePanelButtonOnWindow(
-                            automation.Get(), window, false, panel, toggledButton);
+                            automation.Get(),
+                            panelCondition.Get(),
+                            window,
+                            false,
+                            panel,
+                            toggledButton);
                         break;
 
                     case Command::ToggleDeafen:
                         performed = TogglePanelButtonOnWindow(
-                            automation.Get(), window, true, panel, toggledButton);
+                            automation.Get(),
+                            panelCondition.Get(),
+                            window,
+                            true,
+                            panel,
+                            toggledButton);
                         break;
 
+                    case Command::None:
                     case Command::Refresh:
                         break;
                     }
@@ -695,70 +743,79 @@ namespace aether::media
                     }
                 }
             }
+
+            switch (command)
+            {
+            case Command::EndCall:
+                if (performed)
+                {
+                    utils::Logger::Instance().Info(
+                        L"Discord end-call request invoked the Disconnect button.");
+                    // Publish disconnected immediately so the island collapses
+                    // without waiting for the next polling tick.
+                    PublishState(true, false, false, false);
+                }
+                else
+                {
+                    utils::Logger::Instance().Warning(
+                        L"Discord end-call request could not find an invokable "
+                        L"Disconnect button.");
+                }
+                break;
+
+            case Command::ToggleMute:
+                if (performed && panel.valid)
+                {
+                    utils::Logger::Instance().Info(
+                        L"Discord microphone toggled through UI Automation via '" +
+                        toggledButton + L"' (muted=" +
+                        std::wstring(panel.muted ? L"1" : L"0") + L", deafened=" +
+                        std::wstring(panel.deafened ? L"1" : L"0") + L").");
+                    PublishState(true, panel.connected, panel.muted, panel.deafened);
+                }
+                else
+                {
+                    utils::Logger::Instance().Warning(
+                        L"Discord microphone toggle could not find the Mute button.");
+                }
+                break;
+
+            case Command::ToggleDeafen:
+                if (performed && panel.valid)
+                {
+                    utils::Logger::Instance().Info(
+                        L"Discord deafen toggled through UI Automation via '" +
+                        toggledButton + L"' (muted=" +
+                        std::wstring(panel.muted ? L"1" : L"0") + L", deafened=" +
+                        std::wstring(panel.deafened ? L"1" : L"0") + L").");
+                    PublishState(true, panel.connected, panel.muted, panel.deafened);
+                }
+                else
+                {
+                    utils::Logger::Instance().Warning(
+                        L"Discord deafen toggle could not find the Deafen button.");
+                }
+                break;
+
+            case Command::Refresh:
+                if (performed && panel.valid)
+                {
+                    PublishState(
+                        true, panel.connected, panel.muted, panel.deafened);
+                }
+                break;
+
+            case Command::None:
+                break;
+            }
         }
 
+        disconnectCondition.Reset();
+        panelCondition.Reset();
+        automation.Reset();
         if (comInitialized)
         {
             ::CoUninitialize();
-        }
-
-        switch (command)
-        {
-        case Command::EndCall:
-            if (performed)
-            {
-                utils::Logger::Instance().Info(
-                    L"Discord end-call request invoked the Disconnect button.");
-            }
-            else
-            {
-                utils::Logger::Instance().Warning(
-                    L"Discord end-call request could not find an invokable "
-                    L"Disconnect button.");
-            }
-            break;
-
-        case Command::ToggleMute:
-            if (performed && panel.valid)
-            {
-                utils::Logger::Instance().Info(
-                    L"Discord microphone toggled through UI Automation via '" +
-                    toggledButton + L"' (muted=" +
-                    std::wstring(panel.muted ? L"1" : L"0") + L", deafened=" +
-                    std::wstring(panel.deafened ? L"1" : L"0") + L").");
-                PublishState(true, panel.connected, panel.muted, panel.deafened);
-            }
-            else
-            {
-                utils::Logger::Instance().Warning(
-                    L"Discord microphone toggle could not find the Mute button.");
-            }
-            break;
-
-        case Command::ToggleDeafen:
-            if (performed && panel.valid)
-            {
-                utils::Logger::Instance().Info(
-                    L"Discord deafen toggled through UI Automation via '" +
-                    toggledButton + L"' (muted=" +
-                    std::wstring(panel.muted ? L"1" : L"0") + L", deafened=" +
-                    std::wstring(panel.deafened ? L"1" : L"0") + L").");
-                PublishState(true, panel.connected, panel.muted, panel.deafened);
-            }
-            else
-            {
-                utils::Logger::Instance().Warning(
-                    L"Discord deafen toggle could not find the Deafen button.");
-            }
-            break;
-
-        case Command::Refresh:
-            if (performed && panel.valid)
-            {
-                PublishState(
-                    true, panel.connected, panel.muted, panel.deafened);
-            }
-            break;
         }
     }
 
@@ -799,11 +856,13 @@ namespace aether::media
 
     void DiscordCallControl::PostNotification() noexcept
     {
-        if (notifyWindow_ != nullptr &&
-            notifyMessage_ != 0 &&
-            ::IsWindow(notifyWindow_) != FALSE)
+        const HWND window = notifyWindow_.load(std::memory_order_acquire);
+        const UINT message = notifyMessage_.load(std::memory_order_acquire);
+        if (window != nullptr &&
+            message != 0 &&
+            ::IsWindow(window) != FALSE)
         {
-            ::PostMessageW(notifyWindow_, notifyMessage_, 0, 0);
+            ::PostMessageW(window, message, 0, 0);
         }
     }
 }

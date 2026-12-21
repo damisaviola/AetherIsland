@@ -26,25 +26,32 @@ namespace
     constexpr UINT_PTR kClockTimerId = 3;
     constexpr UINT_PTR kDiscordStateTimerId = 4;
     constexpr UINT kClockTimerIntervalMs = 1000;
-    constexpr UINT kDiscordStateIntervalMs = 1000;
-    constexpr UINT kDiscordIdleIntervalMs = 3000;
-    constexpr ULONGLONG kModeTransitionMs = 200;
-    constexpr ULONGLONG kModeFirstFrameLeadMs = 8;
-    constexpr ULONGLONG kTrackTransitionMs = 150;
-    constexpr ULONGLONG kIconTransitionMs = 130;
-    constexpr ULONGLONG kHoverTransitionMs = 80;
-    constexpr ULONGLONG kWaveformFrameMs = 33;
-    // Mini OSD timings: fade in fast so a volume key feels immediate, hold
-    // briefly after the last change, then crossfade back to the clock.
-    constexpr ULONGLONG kIdleOsdFadeInMs = 90;
-    constexpr ULONGLONG kIdleOsdHoldMs = 1300;
-    constexpr ULONGLONG kIdleOsdFadeOutMs = 160;
-    constexpr ULONGLONG kIdleOsdFrameMs = 16;
+    constexpr UINT kDiscordStateIntervalMs = 2000;
+    constexpr UINT kDiscordIdleIntervalMs = 4000;
+    // High-resolution QPC animation durations (microseconds) so 8 ms
+    // AnimationPump ticks produce smooth, monotonic motion instead of
+    // stepping on GetTickCount64's ~15.6 ms clock tick.
+    constexpr uint64_t kModeTransitionUs = 230'000;
+    constexpr uint64_t kModeFirstFrameLeadUs = 8'000;
+    constexpr uint64_t kTrackTransitionUs = 160'000;
+    constexpr uint64_t kIconTransitionUs = 140'000;
+    constexpr uint64_t kHoverTransitionUs = 90'000;
+    constexpr uint64_t kWaveformFrameUs = 22'000;
+    // Mini OSD timings in microseconds: fade in smoothly so a volume key
+    // feels immediate, hold briefly after the last change, then crossfade
+    // back. High-resolution timing keeps alpha continuous across the 8 ms
+    // animation-pump ticks instead of quantizing to GetTickCount64's coarse
+    // step, which made short fades look steppy.
+    constexpr uint64_t kIdleOsdFadeInUs = 140'000;
+    constexpr uint64_t kIdleOsdHoldUs = 1300'000;
+    constexpr uint64_t kIdleOsdFadeOutUs = 220'000;
+    constexpr uint64_t kIdleOsdFrameUs = 16'000;
     constexpr UINT kTrayExitCommand = 1;
     constexpr UINT kPreviewIdleCommand = 2;
     constexpr UINT kPreviewCompactCommand = 3;
     constexpr UINT kPreviewExpandedCommand = 4;
     constexpr UINT kAutostartCommand = 5;
+    constexpr UINT kPreviewControlCenterCommand = 6;
     constexpr wchar_t kAutostartRegistryPath[] =
         L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     constexpr wchar_t kAutostartValueName[] = L"AetherIsland";
@@ -125,9 +132,13 @@ namespace
         }
 
         aether::core::BatteryInfo info;
+        // Show the battery readout whenever the machine actually has a
+        // battery (laptops, even while plugged in). Desktops report
+        // BATTERY_FLAG_NO_BATTERY, so their pill stays clock-only.
         info.present = (status.BatteryFlag & BATTERY_FLAG_NO_BATTERY) == 0;
         if (info.present)
         {
+            info.pluggedIn = status.ACLineStatus == 1;
             info.percent = status.BatteryLifePercent == 255
                 ? -1
                 : static_cast<int>(status.BatteryLifePercent);
@@ -265,6 +276,14 @@ namespace
         return 1.0f - inverse * inverse * inverse;
     }
 
+    float EaseOutQuart(float value) noexcept
+    {
+        const float t = Clamp01(value);
+        const float inverse = 1.0f - t;
+        const float sq = inverse * inverse;
+        return 1.0f - sq * sq;
+    }
+
     float EaseOutBack(float value) noexcept
     {
         const float t = Clamp01(value);
@@ -272,6 +291,30 @@ namespace
         const float shifted = t - 1.0f;
         return 1.0f + (strength + 1.0f) * shifted * shifted * shifted +
             strength * shifted * shifted;
+    }
+
+    float SmoothStep(float value) noexcept
+    {
+        const float t = Clamp01(value);
+        return t * t * (3.0f - 2.0f * t);
+    }
+
+    uint64_t NowMicros() noexcept
+    {
+        static const uint64_t frequency = []() noexcept -> uint64_t
+        {
+            LARGE_INTEGER value{};
+            return ::QueryPerformanceFrequency(&value) != FALSE && value.QuadPart > 0
+                ? static_cast<uint64_t>(value.QuadPart)
+                : 1'000'000ULL;
+        }();
+
+        LARGE_INTEGER counter{};
+        ::QueryPerformanceCounter(&counter);
+        const uint64_t ticks = static_cast<uint64_t>(counter.QuadPart);
+        const uint64_t seconds = ticks / frequency;
+        const uint64_t remainder = ticks % frequency;
+        return seconds * 1'000'000ULL + (remainder * 1'000'000ULL) / frequency;
     }
 
     float Lerp(float from, float to, float amount) noexcept
@@ -357,6 +400,47 @@ namespace
                 to.showIdlePanel,
                 result.showIdlePanel);
         }
+
+        // Split Dynamic Island satellite bubble morphs smoothly out of (or
+        // back into) the right edge of the main capsule so appearing and
+        // disappearing bubbles glide organically while keeping the whole
+        // island horizontally centered.
+        if (from.showSecondaryBubble && to.showSecondaryBubble)
+        {
+            result.showSecondaryBubble = true;
+            result.secondaryBubble = LerpRect(
+                from.secondaryBubble, to.secondaryBubble, amount);
+        }
+        else if (to.showSecondaryBubble)
+        {
+            const float bubbleW = to.secondaryBubble.Width();
+            const float bubbleH = to.secondaryBubble.Height();
+            const aether::rendering::RectF tucked{
+                result.capsule.right - bubbleW * 0.65f,
+                to.secondaryBubble.top,
+                result.capsule.right + bubbleW * 0.35f,
+                to.secondaryBubble.top + bubbleH
+            };
+            result.showSecondaryBubble = true;
+            result.secondaryBubble = LerpRect(tucked, to.secondaryBubble, amount);
+        }
+        else if (from.showSecondaryBubble)
+        {
+            const float bubbleW = from.secondaryBubble.Width();
+            const float bubbleH = from.secondaryBubble.Height();
+            const aether::rendering::RectF tucked{
+                result.capsule.right - bubbleW * 0.65f,
+                from.secondaryBubble.top,
+                result.capsule.right + bubbleW * 0.35f,
+                from.secondaryBubble.top + bubbleH
+            };
+            result.showSecondaryBubble = amount < 0.92f;
+            result.secondaryBubble = LerpRect(from.secondaryBubble, tucked, amount);
+        }
+        else
+        {
+            result.showSecondaryBubble = false;
+        }
         return result;
     }
 }
@@ -369,6 +453,8 @@ namespace aether::window
         StopAnimationTimer();
         animationPump_.Stop();
         StopProgressTimer();
+        StopCallStateTimer();
+        discordCallControl_.Stop();
         voiceService_.Stop();
         audioLevels_.Stop();
         quickSettings_.Shutdown();
@@ -470,6 +556,8 @@ namespace aether::window
         }
 
         ApplyMediaSnapshot();
+        RefreshBattery();
+        UpdateBrightnessMonitoring();
 
         if (!UpdateIsland())
         {
@@ -582,6 +670,7 @@ namespace aether::window
             animationPump_.Stop();
             StopProgressTimer();
             StopCallStateTimer();
+            discordCallControl_.Stop();
             voiceService_.Stop();
             audioLevels_.Stop();
             quickSettings_.Shutdown();
@@ -618,9 +707,37 @@ namespace aether::window
             };
 
             ::ScreenToClient(window, &point);
-            return ::PtInRect(&capsuleRect_, point) != FALSE
+            const bool inMain = ::PtInRect(&capsuleRect_, point) != FALSE;
+            const bool inBubble = ::PtInRect(&secondaryBubbleRect_, point) != FALSE;
+            return (inMain || inBubble)
                 ? HTCLIENT
                 : HTTRANSPARENT;
+        }
+
+        case WM_RBUTTONUP:
+        {
+            POINT clientPoint{
+                GET_X_LPARAM(lParam),
+                GET_Y_LPARAM(lParam)
+            };
+
+            if (::PtInRect(&capsuleRect_, clientPoint) != FALSE)
+            {
+                // Right-clicking the island opens/closes Control Center
+                // (IdlePanel) anytime — even while music or Discord is live,
+                // keeping the active activity in the floating satellite bubble.
+                if (mode_ == core::IslandMode::IdlePanel)
+                {
+                    SetMode((isCallSession_ || hasMusic_)
+                        ? core::IslandMode::Compact
+                        : core::IslandMode::Idle);
+                }
+                else
+                {
+                    SetMode(core::IslandMode::IdlePanel);
+                }
+            }
+            return 0;
         }
 
         case WM_LBUTTONDOWN:
@@ -632,7 +749,7 @@ namespace aether::window
 
             if (mode_ == core::IslandMode::Expanded &&
                 !modeTransitionActive_ &&
-                !isCallSession_ &&
+                ShowingMusic() &&
                 hasMediaSession_ &&
                 media_.durationTicks > 0 &&
                 IsPointInProgressTrack(clientPoint))
@@ -651,8 +768,9 @@ namespace aether::window
                 !modeTransitionActive_ &&
                 ::PtInRect(&capsuleRect_, clientPoint) != FALSE)
             {
-                // Clicking the speaker icon toggles mute; clicking or
-                // pressing on a track starts a captured drag.
+                // Clicking the speaker icon inside the volume pill toggles
+                // mute; pressing anywhere else on either capsule slider
+                // starts a captured drag.
                 if (::PtInRect(&volumeIconRect_, clientPoint) != FALSE)
                 {
                     if (quickSettings_.ToggleMute() && !UpdateIsland())
@@ -663,12 +781,7 @@ namespace aether::window
                     return 0;
                 }
 
-                RECT volumeHit = volumeSliderRect_;
-                ::InflateRect(&volumeHit, 4, 10);
-                RECT brightnessHit = brightnessSliderRect_;
-                ::InflateRect(&brightnessHit, 4, 10);
-
-                if (::PtInRect(&volumeHit, clientPoint) != FALSE)
+                if (::PtInRect(&volumeSliderRect_, clientPoint) != FALSE)
                 {
                     draggingVolume_ = true;
                     dragVolumePercent_ = -1;
@@ -678,7 +791,7 @@ namespace aether::window
                     return 0;
                 }
 
-                if (::PtInRect(&brightnessHit, clientPoint) != FALSE)
+                if (::PtInRect(&brightnessSliderRect_, clientPoint) != FALSE)
                 {
                     draggingBrightness_ = true;
                     dragBrightnessPercent_ = -1;
@@ -720,14 +833,17 @@ namespace aether::window
                 draggingBrightness_ = false;
                 ::ReleaseCapture();
 
-                // Apply the final brightness immediately and read both
-                // sliders back from the system (authoritative sync).
+                // Apply the final brightness immediately on the worker thread
+                // and sync live volume/brightness without re-enumerating radios.
                 if (!volume)
                 {
                     quickSettings_.SetBrightness(
                         quickSettings_.State().brightness, true);
                 }
-                quickSettings_.RequestRefresh();
+                else
+                {
+                    quickSettings_.ApplyLiveChanges();
+                }
                 return 0;
             }
 
@@ -765,12 +881,14 @@ namespace aether::window
                 return 0;
             }
 
-            const bool inside = ::PtInRect(&capsuleRect_, clientPoint) != FALSE;
+            const bool insideMain = ::PtInRect(&capsuleRect_, clientPoint) != FALSE;
+            const bool insideBubble = ::PtInRect(&secondaryBubbleRect_, clientPoint) != FALSE;
+            const bool inside = insideMain || insideBubble;
 
             core::IslandControl nextControl = core::IslandControl::None;
-            if (inside && mode_ == core::IslandMode::Expanded)
+            if (insideMain && mode_ == core::IslandMode::Expanded)
             {
-                if (isCallSession_)
+                if (ShowingCall())
                 {
                     if (::PtInRect(&previousButtonRect_, clientPoint) != FALSE)
                     {
@@ -802,9 +920,21 @@ namespace aether::window
                 }
             }
 
-            if (nextControl != hoveredControl_)
+            const bool nextProgressHover =
+                insideMain &&
+                mode_ == core::IslandMode::Expanded &&
+                ShowingMusic() &&
+                hasMediaSession_ &&
+                media_.durationTicks > 0 &&
+                IsPointInProgressTrack(clientPoint);
+
+            if (nextControl != hoveredControl_ ||
+                nextProgressHover != hoveredProgress_ ||
+                insideBubble != hoveredSecondaryBubble_)
             {
                 hoveredControl_ = nextControl;
+                hoveredProgress_ = nextProgressHover;
+                hoveredSecondaryBubble_ = insideBubble;
                 if (!UpdateIsland())
                 {
                     utils::Logger::Instance().Error(
@@ -814,21 +944,16 @@ namespace aether::window
 
             if (mode_ == core::IslandMode::IdlePanel)
             {
-                const int nextToggle = inside ? QuickToggleIndexAt(clientPoint) : -1;
+                const int nextToggle = insideMain ? QuickToggleIndexAt(clientPoint) : -1;
 
                 int nextSlider = -1;
-                if (inside)
+                if (insideMain)
                 {
-                    RECT volumeHit = volumeSliderRect_;
-                    ::InflateRect(&volumeHit, 4, 10);
-                    RECT brightnessHit = brightnessSliderRect_;
-                    ::InflateRect(&brightnessHit, 4, 10);
-                    if (::PtInRect(&volumeIconRect_, clientPoint) != FALSE ||
-                        ::PtInRect(&volumeHit, clientPoint) != FALSE)
+                    if (::PtInRect(&volumeSliderRect_, clientPoint) != FALSE)
                     {
                         nextSlider = 0;
                     }
-                    else if (::PtInRect(&brightnessHit, clientPoint) != FALSE)
+                    else if (::PtInRect(&brightnessSliderRect_, clientPoint) != FALSE)
                     {
                         nextSlider = 1;
                     }
@@ -876,9 +1001,13 @@ namespace aether::window
                         L"Failed to update the idle panel after clearing hover.");
                 }
             }
-            if (hoveredControl_ != core::IslandControl::None)
+            if (hoveredControl_ != core::IslandControl::None ||
+                hoveredProgress_ ||
+                hoveredSecondaryBubble_)
             {
                 hoveredControl_ = core::IslandControl::None;
+                hoveredProgress_ = false;
+                hoveredSecondaryBubble_ = false;
                 if (!UpdateIsland())
                 {
                     utils::Logger::Instance().Error(
@@ -899,7 +1028,10 @@ namespace aether::window
                     quickSettings_.SetBrightness(
                         quickSettings_.State().brightness, true);
                 }
-                quickSettings_.RequestRefresh();
+                else
+                {
+                    quickSettings_.ApplyLiveChanges();
+                }
                 return 0;
             }
 
@@ -916,6 +1048,7 @@ namespace aether::window
             return ::DefWindowProcW(window, message, wParam, lParam);
 
         case WM_DPICHANGED:
+            InvalidateMonitorCache();
             if (!UpdateIsland())
             {
                 utils::Logger::Instance().Error(L"Failed to update the island after a DPI change.");
@@ -923,16 +1056,40 @@ namespace aether::window
             return 0;
 
         case WM_DISPLAYCHANGE:
+            InvalidateMonitorCache();
             if (!UpdateIsland())
             {
                 utils::Logger::Instance().Error(L"Failed to update the island after a display change.");
             }
             return 0;
 
-        case WM_SETTINGCHANGE:
-            if (wParam == SPI_SETWORKAREA && !UpdateIsland())
+        case WM_POWERBROADCAST:
+            if (wParam == PBT_APMPOWERSTATUSCHANGE)
             {
-                utils::Logger::Instance().Error(L"Failed to update the island after a work-area change.");
+                // AC plug/unplug arrives here immediately; the idle clock
+                // timer is the fallback for systems that skip this message.
+                const bool osdStarted = RefreshBattery();
+                if (!UpdateIsland())
+                {
+                    utils::Logger::Instance().Error(
+                        L"Failed to update the island after a power status change.");
+                }
+                if (osdStarted)
+                {
+                    UpdateAnimationTimer();
+                }
+                return TRUE;
+            }
+            return ::DefWindowProcW(window, message, wParam, lParam);
+
+        case WM_SETTINGCHANGE:
+            if (wParam == SPI_SETWORKAREA)
+            {
+                InvalidateMonitorCache();
+                if (!UpdateIsland())
+                {
+                    utils::Logger::Instance().Error(L"Failed to update the island after a work-area change.");
+                }
             }
             if (mode_ == core::IslandMode::IdlePanel)
             {
@@ -948,27 +1105,57 @@ namespace aether::window
         case WM_TIMER:
             if (wParam == kProgressTimerId)
             {
-                mediaService_.RefreshPlaybackState();
+                if (ShowingMusic() && hasMediaSession_)
+                {
+                    mediaService_.RefreshPlaybackState();
+                }
+
+                // Tick the live call duration directly once per second while
+                // viewing a call (Compact or Expanded), even when muted.
+                if (ShowingCall() &&
+                    (mode_ == core::IslandMode::Compact ||
+                        mode_ == core::IslandMode::Expanded) &&
+                    !UpdateIsland())
+                {
+                    utils::Logger::Instance().Error(
+                        L"Failed to update the call duration timer.");
+                }
                 return 0;
             }
 
             if (wParam == kClockTimerId)
             {
-                lastClockMinute_ = CurrentClockMinute();
+                const int currentMinute = CurrentClockMinute();
+                const bool minuteChanged = currentMinute != lastClockMinute_;
+                lastClockMinute_ = currentMinute;
+
+                const core::BatteryInfo previousBattery = battery_;
+                const bool osdStarted = RefreshBattery();
+                const bool batteryChanged =
+                    osdStarted ||
+                    battery_.present != previousBattery.present ||
+                    battery_.charging != previousBattery.charging ||
+                    battery_.pluggedIn != previousBattery.pluggedIn ||
+                    battery_.percent != previousBattery.percent ||
+                    battery_.estimatedMinutes != previousBattery.estimatedMinutes;
+
                 if (mode_ == core::IslandMode::IdlePanel)
                 {
-                    // Brightness has no change event we can subscribe to, so
-                    // while the panel is open re-read the system state once
-                    // a second (radios await asynchronously; the volume and
-                    // brightness reads are quick local calls). External
-                    // changes (FN keys, Windows slider) then sync into the
-                    // panel within a second instead of going stale.
-                    quickSettings_.RequestRefresh();
+                    // Only redraw when the minute or battery status changed.
+                    if ((minuteChanged || batteryChanged) && !UpdateIsland())
+                    {
+                        utils::Logger::Instance().Error(
+                            L"Failed to update the idle panel clock.");
+                    }
                 }
-                if (!UpdateIsland())
+                else if (!UpdateIsland())
                 {
                     utils::Logger::Instance().Error(
                         L"Failed to update the idle clock.");
+                }
+                if (osdStarted)
+                {
+                    UpdateAnimationTimer();
                 }
                 UpdateClockTimer();
                 return 0;
@@ -1020,6 +1207,12 @@ namespace aether::window
                     {
                         callMicMuted_ = muted;
                         callDeafened_ = state.deafened;
+                        if (callMicMuted_)
+                        {
+                            callSpeakingLevel_ = 0.0f;
+                            smoothedWaveformLevels_.fill(0.0f);
+                            waveformHasLiveSignal_ = false;
+                        }
                         changed = true;
                     }
                 }
@@ -1052,6 +1245,7 @@ namespace aether::window
                 UpdateProgressTimer();
                 UpdateClockTimer();
                 UpdateCallStateTimer();
+                UpdateAnimationTimer();
             }
             return 0;
         }
@@ -1094,19 +1288,23 @@ namespace aether::window
         }
     }
 
-    bool WindowManager::UpdateIsland()
+    void WindowManager::InvalidateMonitorCache() noexcept
     {
+        monitorCacheValid_ = false;
+    }
+
+    bool WindowManager::EnsureMonitorCache()
+    {
+        if (monitorCacheValid_ && targetMonitor_ != nullptr)
+        {
+            return true;
+        }
+
         const HMONITOR monitor = SelectTargetMonitor();
         if (monitor == nullptr)
         {
             return false;
         }
-
-        // Brightness has no change event. Poll it on the brightness worker
-        // only while the idle pill can actually show the OSD; everywhere
-        // else the worker stays parked.
-        quickSettings_.SetBrightnessMonitoring(
-            mode_ == core::IslandMode::Idle && !modeTransitionActive_);
 
         MONITORINFO monitorInfo{};
         monitorInfo.cbSize = sizeof(monitorInfo);
@@ -1116,18 +1314,131 @@ namespace aether::window
             return false;
         }
 
-        layout_ = CurrentLayout(::GetTickCount64());
+        targetMonitor_ = monitor;
+        cachedWorkArea_ = monitorInfo.rcWork;
+        cachedDpi_ = DpiForMonitor(monitor);
+        monitorCacheValid_ = true;
+        return true;
+    }
 
-        const UINT dpi = DpiForMonitor(monitor);
+    void WindowManager::UpdateBrightnessMonitoring()
+    {
+        // Brightness has no change event. Poll it on the brightness worker
+        // while the idle pill, compact pill, or idle panel is settled so
+        // external FN/slider changes stay synced off the UI thread.
+        quickSettings_.SetBrightnessMonitoring(
+            (mode_ == core::IslandMode::Idle ||
+                mode_ == core::IslandMode::Compact ||
+                mode_ == core::IslandMode::IdlePanel) &&
+            !modeTransitionActive_);
+    }
+
+    bool WindowManager::ShowingCall() const noexcept
+    {
+        return mode_ != core::IslandMode::IdlePanel &&
+            isCallSession_ &&
+            primaryActivity_ == core::IslandActivity::Call;
+    }
+
+    bool WindowManager::ShowingMusic() const noexcept
+    {
+        return mode_ != core::IslandMode::IdlePanel &&
+            hasMusic_ &&
+            primaryActivity_ == core::IslandActivity::Music;
+    }
+
+    core::SecondaryBubbleKind WindowManager::ActiveSecondaryBubbleKind() const noexcept
+    {
+        if (mode_ == core::IslandMode::IdlePanel)
+        {
+            if (isCallSession_)
+            {
+                return core::SecondaryBubbleKind::Call;
+            }
+            if (hasMusic_)
+            {
+                return core::SecondaryBubbleKind::Music;
+            }
+            return core::SecondaryBubbleKind::None;
+        }
+
+        if (mode_ == core::IslandMode::Compact ||
+            mode_ == core::IslandMode::Expanded)
+        {
+            if (isCallSession_ && hasMusic_)
+            {
+                return primaryActivity_ == core::IslandActivity::Call
+                    ? core::SecondaryBubbleKind::Music
+                    : core::SecondaryBubbleKind::Call;
+            }
+        }
+
+        return core::SecondaryBubbleKind::None;
+    }
+
+    void WindowManager::SwitchToSecondaryActivity()
+    {
+        const core::SecondaryBubbleKind bubbleKind = ActiveSecondaryBubbleKind();
+        if (bubbleKind == core::SecondaryBubbleKind::None)
+        {
+            return;
+        }
+
+        if (bubbleKind == core::SecondaryBubbleKind::Music)
+        {
+            primaryActivity_ = core::IslandActivity::Music;
+        }
+        else if (bubbleKind == core::SecondaryBubbleKind::Call)
+        {
+            primaryActivity_ = core::IslandActivity::Call;
+        }
+
+        // Reset smoothed bars so the newly focused activity starts clean from
+        // its own audio channel (mic vs speaker loopback).
+        smoothedWaveformLevels_.fill(0.0f);
+        waveformHasLiveSignal_ = false;
+        hoveredSecondaryBubble_ = false;
+
+        BeginModeTransition(core::IslandMode::Expanded);
+        if (!UpdateIsland())
+        {
+            utils::Logger::Instance().Error(
+                L"Failed to update the island after switching activities.");
+        }
+        UpdateProgressTimer();
+        UpdateClockTimer();
+        UpdateAnimationTimer();
+    }
+
+    bool WindowManager::UpdateIsland()
+    {
+        if (!EnsureMonitorCache())
+        {
+            return false;
+        }
+
+        const uint64_t nowUs = NowMicros();
+        layout_ = CurrentLayout(nowUs);
+
+        const UINT dpi = cachedDpi_;
         const int capsuleWidthPx = ScaleForDpi(
             static_cast<int>(std::lround(layout_.capsule.Width())),
+            dpi);
+        const int totalWidthPx = ScaleForDpi(
+            static_cast<int>(std::lround(layout_.TotalWidth())),
             dpi);
         const int capsuleHeightPx = ScaleForDpi(
             static_cast<int>(std::lround(layout_.capsule.Height())),
             dpi);
+        const int bubbleBottomPx = layout_.showSecondaryBubble
+            ? ScaleForDpi(
+                static_cast<int>(std::lround(layout_.secondaryBubble.bottom)),
+                dpi)
+            : 0;
+        const int totalHeightPx = std::max(capsuleHeightPx, bubbleBottomPx);
         const int surfaceMarginPx = ScaleForDpi(config::kSurfaceMargin, dpi);
-        const int surfaceWidth = capsuleWidthPx + surfaceMarginPx * 2;
-        const int surfaceHeight = capsuleHeightPx + surfaceMarginPx * 2;
+        const int surfaceWidth = totalWidthPx + surfaceMarginPx * 2;
+        const int surfaceHeight = totalHeightPx + surfaceMarginPx * 2;
 
         if (!surface_.Resize(surfaceWidth, surfaceHeight))
         {
@@ -1135,17 +1446,17 @@ namespace aether::window
             return false;
         }
 
-        battery_ = QueryBatteryInfo();
+        const bool showingCall = ShowingCall();
 
         rendering::IslandLayout renderLayout = layout_;
-        if (isCallSession_ && mode_ == core::IslandMode::Expanded)
+        if (showingCall && mode_ == core::IslandMode::Expanded)
         {
             // Calls have no meaningful progress timeline; hide the track.
             renderLayout.showProgress = false;
         }
 
         core::IslandMediaState displayMedia = media_;
-        if (scrubbing_ && media_.durationTicks > 0)
+        if (scrubbing_ && !showingCall && media_.durationTicks > 0)
         {
             displayMedia.progress = scrubFraction_;
             displayMedia.elapsedTicks = static_cast<int64_t>(
@@ -1154,32 +1465,23 @@ namespace aether::window
             displayMedia.elapsed = FormatTicks(displayMedia.elapsedTicks);
         }
 
-        if (isCallSession_ && mode_ == core::IslandMode::Expanded)
+        if (showingCall && mode_ == core::IslandMode::Expanded)
         {
             if (syntheticCall_)
             {
                 displayMedia.title = currentVoice_.title.empty()
                     ? currentVoice_.appDisplayName + L" Voice"
                     : currentVoice_.title;
-                displayMedia.artist = currentVoice_.appDisplayName + L" • Voice";
-                if (currentVoice_.sinceTick != 0)
-                {
-                    const int64_t elapsedTicks = static_cast<int64_t>(
-                        (::GetTickCount64() - currentVoice_.sinceTick) * 10000ULL);
-                    displayMedia.artist += L" • " + FormatTicks(elapsedTicks);
-                }
+                displayMedia.artist = currentVoice_.appDisplayName;
             }
-            else
+            else if (displayMedia.title.empty() ||
+                displayMedia.title == L"Unknown track")
             {
-                displayMedia.artist = FriendlyCallName(sourceAppId_) + L" • Voice";
-                if (media_.elapsedTicks > 0)
-                {
-                    displayMedia.artist += L" • " + media_.elapsed;
-                }
+                displayMedia.title = FriendlyCallName(sourceAppId_) + L" Voice";
             }
         }
 
-        if (syntheticCall_)
+        if (showingCall && syntheticCall_)
         {
             displayMedia.isPlaying = true;
         }
@@ -1191,16 +1493,16 @@ namespace aether::window
                 mode_,
                 dpi,
                 artwork_,
-                CurrentAnimationParams(::GetTickCount64()),
+                CurrentAnimationParams(nowUs),
                 battery_))
         {
             utils::Logger::Instance().Error(L"Failed to render the island.");
             return false;
         }
 
-        const RECT& workArea = monitorInfo.rcWork;
+        const RECT& workArea = cachedWorkArea_;
         const int workWidth = workArea.right - workArea.left;
-        const int islandX = workArea.left + (workWidth - capsuleWidthPx) / 2;
+        const int islandX = workArea.left + (workWidth - totalWidthPx) / 2;
         const int islandY = workArea.top + ScaleForDpi(config::kTopOffset, dpi);
         const int surfaceX = islandX - surfaceMarginPx;
         const int surfaceY = islandY - surfaceMarginPx;
@@ -1217,6 +1519,14 @@ namespace aether::window
             surfaceMarginPx + capsuleWidthPx,
             surfaceMarginPx + capsuleHeightPx
         };
+
+        SetRectEmpty(&secondaryBubbleRect_);
+        if (layout_.showSecondaryBubble &&
+            ActiveSecondaryBubbleKind() != core::SecondaryBubbleKind::None)
+        {
+            secondaryBubbleRect_ = ToClientRect(
+                layout_.secondaryBubble, dpi, surfaceMarginPx);
+        }
 
         SetRectEmpty(&previousButtonRect_);
         SetRectEmpty(&playPauseButtonRect_);
@@ -1257,15 +1567,13 @@ namespace aether::window
             progressTrackRect_ = ToClientRect(renderLayout.progressTrack, dpi, surfaceMarginPx);
         }
 
-        targetMonitor_ = monitor;
-
         const std::wstring signature =
             std::to_wstring(static_cast<int>(mode_)) + L"|" +
             std::to_wstring(dpi) + L"|" +
             std::to_wstring(islandX) + L"," +
             std::to_wstring(islandY) + L"|" +
-            std::to_wstring(capsuleWidthPx) + L"x" +
-            std::to_wstring(capsuleHeightPx);
+            std::to_wstring(totalWidthPx) + L"x" +
+            std::to_wstring(totalHeightPx);
 
         if (signature != lastLayoutLog_ && !modeTransitionActive_)
         {
@@ -1274,8 +1582,8 @@ namespace aether::window
                 L"Island state " + std::wstring(core::ToString(mode_)) + L" positioned at " +
                 std::to_wstring(islandX) + L"," +
                 std::to_wstring(islandY) + L" with size " +
-                std::to_wstring(capsuleWidthPx) + L"x" +
-                std::to_wstring(capsuleHeightPx) + L" at DPI " +
+                std::to_wstring(totalWidthPx) + L"x" +
+                std::to_wstring(totalHeightPx) + L" at DPI " +
                 std::to_wstring(dpi) + L".");
         }
 
@@ -1305,23 +1613,48 @@ namespace aether::window
 
     void WindowManager::BeginModeTransition(core::IslandMode target)
     {
-        const ULONGLONG now = ::GetTickCount64();
-        if (mode_ == target && !modeTransitionActive_)
+        const uint64_t nowUs = NowMicros();
+        const core::SecondaryBubbleKind previousBubbleKind = ActiveSecondaryBubbleKind();
+        const core::IslandMode previousMode = mode_;
+        mode_ = target;
+
+        const bool targetCallMode = ShowingCall();
+        const core::SecondaryBubbleKind targetBubbleKind = ActiveSecondaryBubbleKind();
+        const bool targetHasBubble = targetBubbleKind != core::SecondaryBubbleKind::None;
+        const rendering::IslandLayout targetLayout =
+            rendering::ComputeIslandLayout(target, targetCallMode, targetHasBubble);
+
+        if (previousMode == target &&
+            !modeTransitionActive_ &&
+            layout_.capsule.Width() == targetLayout.capsule.Width() &&
+            layout_.capsule.Height() == targetLayout.capsule.Height() &&
+            layout_.showSecondaryBubble == targetLayout.showSecondaryBubble &&
+            layout_.showProgress == targetLayout.showProgress)
         {
             UpdateAnimationTimer();
             return;
         }
 
-        transitionFrom_ = CurrentLayout(now);
-        transitionTo_ = rendering::ComputeIslandLayout(target);
+        // Capture `from` using the actual on-screen layout when settled so
+        // activity swaps (e.g. Call <-> Music) morph smoothly from the exact
+        // previous geometry even after `primaryActivity_` has flipped.
+        mode_ = previousMode;
+        transitionFrom_ = (!modeTransitionActive_ && layout_.capsule.Width() > 0.0f)
+            ? layout_
+            : CurrentLayout(nowUs);
         mode_ = target;
-        if (target != core::IslandMode::Idle)
+        transitionTo_ = targetLayout;
+        transitionBubbleKind_ = targetHasBubble ? targetBubbleKind : previousBubbleKind;
+
+        if (target != core::IslandMode::Idle &&
+            target != core::IslandMode::Compact)
         {
             ResetIdleOsd();
         }
         if (target != core::IslandMode::Expanded)
         {
             hoveredControl_ = core::IslandControl::None;
+            hoveredProgress_ = false;
         }
         if (target != core::IslandMode::IdlePanel)
         {
@@ -1332,70 +1665,149 @@ namespace aether::window
         }
         else
         {
-            // Fresh toggle states for the first panel frame; the readback
-            // posts kQuickSettingsMessage if anything changed meanwhile.
-            quickSettings_.RequestRefresh();
+            // Apply live volume/brightness/theme synchronously without
+            // kicking off a radio re-enumeration during the open animation.
+            quickSettings_.ApplyLiveChanges();
         }
-        modeTransitionStart_ = now - kModeFirstFrameLeadMs;
+        modeTransitionStartUs_ = nowUs >= kModeFirstFrameLeadUs
+            ? nowUs - kModeFirstFrameLeadUs
+            : 0;
         modeTransitionActive_ = true;
+        UpdateBrightnessMonitoring();
         UpdateAnimationTimer();
     }
 
-    rendering::IslandLayout WindowManager::CurrentLayout(ULONGLONG now) const
+    rendering::IslandLayout WindowManager::CurrentLayout(uint64_t nowUs) const
     {
         if (!modeTransitionActive_)
         {
-            return rendering::ComputeIslandLayout(mode_);
+            const bool hasBubble =
+                ActiveSecondaryBubbleKind() != core::SecondaryBubbleKind::None;
+            return rendering::ComputeIslandLayout(mode_, ShowingCall(), hasBubble);
         }
 
-        const ULONGLONG elapsed = now - modeTransitionStart_;
-        if (elapsed >= kModeTransitionMs)
+        const uint64_t elapsed = nowUs > modeTransitionStartUs_
+            ? nowUs - modeTransitionStartUs_
+            : 0;
+        if (elapsed >= kModeTransitionUs)
         {
             return transitionTo_;
         }
 
-        const float progress = EaseOutCubic(
-            static_cast<float>(elapsed) / static_cast<float>(kModeTransitionMs));
+        const float progress = EaseOutQuart(
+            static_cast<float>(elapsed) / static_cast<float>(kModeTransitionUs));
         return LerpLayout(transitionFrom_, transitionTo_, progress);
     }
 
-    core::IslandAnimationParams WindowManager::CurrentAnimationParams(ULONGLONG now) const
+    core::IslandAnimationParams WindowManager::CurrentAnimationParams(uint64_t nowUs) const
     {
         core::IslandAnimationParams params;
         params.hoverAmount = hoverAmount_;
-        params.idlePhaseSeconds = static_cast<float>(now) / 1000.0f;
+        params.idlePhaseSeconds = static_cast<float>(nowUs) / 1'000'000.0f;
 
         if (idleOsdKind_ != core::IdleOsdKind::None)
         {
-            const ULONGLONG sinceShown = now - idleOsdShownAt_;
-            const ULONGLONG sinceChange = now - idleOsdLastChange_;
+            const uint64_t sinceShown = nowUs > idleOsdShownAtUs_
+                ? nowUs - idleOsdShownAtUs_
+                : 0;
+            const uint64_t sinceChange = nowUs > idleOsdLastChangeUs_
+                ? nowUs - idleOsdLastChangeUs_
+                : 0;
             float alpha = 1.0f;
-            if (sinceShown < kIdleOsdFadeInMs)
+            if (sinceShown < kIdleOsdFadeInUs)
             {
-                alpha = EaseOutCubic(
+                alpha = SmoothStep(
                     static_cast<float>(sinceShown) /
-                    static_cast<float>(kIdleOsdFadeInMs));
+                    static_cast<float>(kIdleOsdFadeInUs));
             }
-            else if (sinceChange >= kIdleOsdHoldMs)
+            else if (sinceChange >= kIdleOsdHoldUs)
             {
-                const ULONGLONG fadeElapsed = sinceChange - kIdleOsdHoldMs;
-                alpha = 1.0f - EaseOutCubic(std::min(
+                const uint64_t fadeElapsed = sinceChange - kIdleOsdHoldUs;
+                alpha = 1.0f - SmoothStep(std::min(
                     1.0f,
                     static_cast<float>(fadeElapsed) /
-                        static_cast<float>(kIdleOsdFadeOutMs)));
+                        static_cast<float>(kIdleOsdFadeOutUs)));
             }
 
             params.idleOsdKind = idleOsdKind_;
             params.idleOsdAlpha = std::clamp(alpha, 0.0f, 1.0f);
             params.idleOsdValue = idleOsdValue_;
+            params.idleOsdElapsedSeconds =
+                static_cast<float>(sinceShown) / 1'000'000.0f;
             params.idleOsdPercent = idleOsdPercent_;
         }
-        params.callMode = isCallSession_;
+
+        const bool showingCall = ShowingCall();
+        params.callMode = showingCall;
         params.callMuted = callMicMuted_;
         params.callDeafened = callDeafened_;
+        params.callSpeakingLevel = callMicMuted_ ? 0.0f : callSpeakingLevel_;
+        if (isCallSession_)
+        {
+            if (syntheticCall_)
+            {
+                params.callAppName = currentVoice_.appDisplayName;
+                params.callSubtitle = !currentVoice_.subtitle.empty()
+                    ? currentVoice_.subtitle
+                    : currentVoice_.appDisplayName;
+                if (currentVoice_.sinceTick != 0)
+                {
+                    const int64_t elapsedTicks = static_cast<int64_t>(
+                        (::GetTickCount64() - currentVoice_.sinceTick) * 10000ULL);
+                    params.callDuration = FormatTicks(elapsedTicks);
+                }
+            }
+            else
+            {
+                params.callAppName = FriendlyCallName(sourceAppId_);
+                params.callSubtitle = params.callAppName;
+                if (media_.elapsedTicks > 0)
+                {
+                    params.callDuration = media_.elapsed;
+                }
+            }
+        }
+
+        // Secondary satellite bubble state & smooth fade during split/merge.
+        const core::SecondaryBubbleKind activeBubble = ActiveSecondaryBubbleKind();
+        if (modeTransitionActive_)
+        {
+            const uint64_t elapsed = nowUs > modeTransitionStartUs_
+                ? nowUs - modeTransitionStartUs_
+                : 0;
+            const float progress = EaseOutQuart(std::min(
+                1.0f,
+                static_cast<float>(elapsed) / static_cast<float>(kModeTransitionUs)));
+
+            if (transitionFrom_.showSecondaryBubble && transitionTo_.showSecondaryBubble)
+            {
+                params.secondaryBubbleKind = activeBubble;
+                params.secondaryBubbleOpacity = 1.0f;
+            }
+            else if (transitionTo_.showSecondaryBubble)
+            {
+                params.secondaryBubbleKind = activeBubble;
+                params.secondaryBubbleOpacity = SmoothStep(progress);
+            }
+            else if (transitionFrom_.showSecondaryBubble)
+            {
+                params.secondaryBubbleKind = transitionBubbleKind_;
+                params.secondaryBubbleOpacity = 1.0f - SmoothStep(progress);
+            }
+        }
+        else
+        {
+            params.secondaryBubbleKind = activeBubble;
+            params.secondaryBubbleOpacity =
+                activeBubble != core::SecondaryBubbleKind::None ? 1.0f : 0.0f;
+        }
+        params.secondaryBubbleHovered = hoveredSecondaryBubble_;
+
         params.hoveredControl = hoveredControl_;
+        params.progressHovered = hoveredProgress_ || scrubbing_;
         params.idlePanelHoveredToggle = hoveredToggle_;
         params.idlePanelHoveredSlider = hoveredSlider_;
+        if (mode_ == core::IslandMode::IdlePanel)
         {
             const system::QuickSettingsState quick = quickSettings_.State();
             params.wifiAvailable = quick.wifiAvailable;
@@ -1414,24 +1826,28 @@ namespace aether::window
 
         if (modeTransitionActive_)
         {
-            const ULONGLONG elapsed = now - modeTransitionStart_;
-            if (elapsed < kModeTransitionMs)
+            const uint64_t elapsed = nowUs > modeTransitionStartUs_
+                ? nowUs - modeTransitionStartUs_
+                : 0;
+            if (elapsed < kModeTransitionUs)
             {
-                const float eased = EaseOutCubic(
-                    static_cast<float>(elapsed) / static_cast<float>(kModeTransitionMs));
+                const float eased = EaseOutQuart(
+                    static_cast<float>(elapsed) / static_cast<float>(kModeTransitionUs));
                 // Start mostly visible so the first frame already responds;
                 // a slow opacity ramp reads as input lag.
-                params.contentOpacity = 0.6f + 0.4f * eased;
+                params.contentOpacity = 0.65f + 0.35f * eased;
             }
         }
 
         if (trackTransitionActive_)
         {
-            const ULONGLONG elapsed = now - trackTransitionStart_;
-            if (elapsed < kTrackTransitionMs)
+            const uint64_t elapsed = nowUs > trackTransitionStartUs_
+                ? nowUs - trackTransitionStartUs_
+                : 0;
+            if (elapsed < kTrackTransitionUs)
             {
                 const float eased = EaseOutCubic(
-                    static_cast<float>(elapsed) / static_cast<float>(kTrackTransitionMs));
+                    static_cast<float>(elapsed) / static_cast<float>(kTrackTransitionUs));
                 params.contentOpacity *= eased;
                 params.contentOffsetY = 6.0f * (1.0f - eased);
             }
@@ -1439,11 +1855,13 @@ namespace aether::window
 
         if (iconTransitionActive_)
         {
-            const ULONGLONG elapsed = now - iconTransitionStart_;
-            if (elapsed < kIconTransitionMs)
+            const uint64_t elapsed = nowUs > iconTransitionStartUs_
+                ? nowUs - iconTransitionStartUs_
+                : 0;
+            if (elapsed < kIconTransitionUs)
             {
                 const float progress =
-                    static_cast<float>(elapsed) / static_cast<float>(kIconTransitionMs);
+                    static_cast<float>(elapsed) / static_cast<float>(kIconTransitionUs);
                 params.playPauseIconOpacity = EaseOutCubic(progress);
                 params.playPauseIconScale = 0.72f + 0.28f * EaseOutBack(progress);
             }
@@ -1451,27 +1869,33 @@ namespace aether::window
 
         if (WaveformAnimationNeeded())
         {
-            // In a call the equalizer follows our own microphone instead of
-            // the speakers, so it reacts when we speak — exactly like the
-            // in-call voice indicator in Discord. Muted/deafened stays flat
-            // rather than pretending there is input.
-            const bool microphoneWaveform = isCallSession_;
+            // Equalizer follows the currently focused activity: microphone
+            // while viewing Call, system loopback while viewing Music.
+            const bool microphoneWaveform = showingCall;
             const bool silentCall = microphoneWaveform && callMicMuted_;
             if (!silentCall)
             {
-                const media::AudioLevels levels = microphoneWaveform
-                    ? audioLevels_.MicrophoneSnapshot()
-                    : audioLevels_.Snapshot();
-                if (levels.valid)
+                if (waveformHasLiveSignal_)
                 {
                     params.waveformReal = true;
-                    params.waveformLevels = levels.values;
+                    params.waveformLevels = smoothedWaveformLevels_;
                 }
-                else if (!microphoneWaveform)
+                else
                 {
-                    params.waveformAnimated = true;
-                    params.waveformPhaseSeconds =
-                        static_cast<float>(now) / 1000.0f;
+                    const media::AudioLevels levels = microphoneWaveform
+                        ? audioLevels_.MicrophoneSnapshot()
+                        : audioLevels_.Snapshot();
+                    if (levels.valid)
+                    {
+                        params.waveformReal = true;
+                        params.waveformLevels = levels.values;
+                    }
+                    else if (!microphoneWaveform)
+                    {
+                        params.waveformAnimated = true;
+                        params.waveformPhaseSeconds =
+                            static_cast<float>(nowUs) / 1'000'000.0f;
+                    }
                 }
             }
         }
@@ -1481,14 +1905,19 @@ namespace aether::window
 
     bool WindowManager::WaveformAnimationNeeded() const
     {
-        // A muted call has no microphone input to animate; skip the frame
-        // pump until the user unmutes (state changes still render once).
-        const bool mutedCallWaveform = isCallSession_ && callMicMuted_;
-        return ((hasMediaSession_ && media_.isPlaying) || syntheticCall_) &&
-            (mode_ == core::IslandMode::Compact ||
-                mode_ == core::IslandMode::Expanded) &&
-            !modeTransitionActive_ &&
-            !mutedCallWaveform;
+        if (modeTransitionActive_ ||
+            (mode_ != core::IslandMode::Compact &&
+                mode_ != core::IslandMode::Expanded))
+        {
+            return false;
+        }
+
+        if (ShowingCall())
+        {
+            return !callMicMuted_;
+        }
+
+        return ShowingMusic() && hasMediaSession_ && media_.isPlaying;
     }
 
     bool WindowManager::IdleAnimationNeeded() const
@@ -1527,7 +1956,7 @@ namespace aether::window
         animationPump_.SetActive(needed);
         if (needed)
         {
-            lastAnimationTick_ = ::GetTickCount64();
+            lastAnimationTickUs_ = NowMicros();
         }
     }
 
@@ -1541,29 +1970,37 @@ namespace aether::window
     {
         animationPump_.NotifyTickHandled();
 
+        const uint64_t nowUs = NowMicros();
         const ULONGLONG now = ::GetTickCount64();
-        ULONGLONG elapsed = lastAnimationTick_ == 0 ? 16 : now - lastAnimationTick_;
-        lastAnimationTick_ = now;
-        if (elapsed > 50)
+        uint64_t elapsedUs = lastAnimationTickUs_ == 0 || nowUs <= lastAnimationTickUs_
+            ? 8'000
+            : nowUs - lastAnimationTickUs_;
+        lastAnimationTickUs_ = nowUs;
+        if (elapsedUs > 50'000)
         {
-            elapsed = 50;
+            elapsedUs = 50'000;
         }
+        const float elapsedMs = static_cast<float>(elapsedUs) / 1000.0f;
 
         bool needsRender = false;
+        bool modeTransitionFinished = false;
 
         if (modeTransitionActive_)
         {
             needsRender = true;
-            if (now - modeTransitionStart_ >= kModeTransitionMs)
+            if (nowUs > modeTransitionStartUs_ &&
+                nowUs - modeTransitionStartUs_ >= kModeTransitionUs)
             {
                 modeTransitionActive_ = false;
+                modeTransitionFinished = true;
             }
         }
 
         if (trackTransitionActive_)
         {
             needsRender = true;
-            if (now - trackTransitionStart_ >= kTrackTransitionMs)
+            if (nowUs > trackTransitionStartUs_ &&
+                nowUs - trackTransitionStartUs_ >= kTrackTransitionUs)
             {
                 trackTransitionActive_ = false;
             }
@@ -1572,7 +2009,8 @@ namespace aether::window
         if (iconTransitionActive_)
         {
             needsRender = true;
-            if (now - iconTransitionStart_ >= kIconTransitionMs)
+            if (nowUs > iconTransitionStartUs_ &&
+                nowUs - iconTransitionStartUs_ >= kIconTransitionUs)
             {
                 iconTransitionActive_ = false;
             }
@@ -1580,7 +2018,7 @@ namespace aether::window
 
         const float hoverTarget = hovered_ ? 1.0f : 0.0f;
         const float hoverStep =
-            static_cast<float>(elapsed) / static_cast<float>(kHoverTransitionMs);
+            static_cast<float>(elapsedUs) / static_cast<float>(kHoverTransitionUs);
         const float previousHover = hoverAmount_;
         if (hoverAmount_ < hoverTarget)
         {
@@ -1596,10 +2034,117 @@ namespace aether::window
             needsRender = true;
         }
 
-        if (WaveformAnimationNeeded() &&
-            now - lastWaveformRender_ >= kWaveformFrameMs)
+        const bool compactOsdActive =
+            mode_ == core::IslandMode::Compact &&
+            idleOsdKind_ != core::IdleOsdKind::None;
+        const bool waveformActive = WaveformAnimationNeeded();
+        if (waveformActive && !compactOsdActive &&
+            (lastWaveformRenderUs_ == 0 ||
+                nowUs - lastWaveformRenderUs_ >= kWaveformFrameUs))
         {
-            needsRender = true;
+            // Smooth real audio spectrum bands on the UI thread with
+            // frame-rate-independent exponential attack/decay so bars glide
+            // fluidly between ~42 ms FFT blocks — and skip redrawing
+            // completely during silent stretches of a call!
+            const bool microphoneWaveform = ShowingCall();
+            const media::AudioLevels raw = microphoneWaveform
+                ? audioLevels_.MicrophoneSnapshot()
+                : audioLevels_.Snapshot();
+
+            if (raw.valid)
+            {
+                waveformHasLiveSignal_ = true;
+                const float dt = std::max(0.001f, elapsedMs / 1000.0f);
+                const float attackAlpha = 1.0f - std::exp(-dt / 0.028f);
+                const float decayAlpha = 1.0f - std::exp(-dt / 0.115f);
+                bool anyMoved = false;
+                float energySum = 0.0f;
+
+                for (std::size_t i = 0; i < smoothedWaveformLevels_.size(); ++i)
+                {
+                    const float target = std::clamp(raw.values[i], 0.0f, 1.0f);
+                    float& current = smoothedWaveformLevels_[i];
+                    const float alpha = target > current ? attackAlpha : decayAlpha;
+                    const float next = current + (target - current) * alpha;
+                    const float snapped = next < 0.004f ? 0.0f : next;
+                    if (std::abs(snapped - current) > 0.003f)
+                    {
+                        anyMoved = true;
+                    }
+                    current = snapped;
+                    energySum += current;
+                }
+
+                if (microphoneWaveform)
+                {
+                    const float targetSpeaking =
+                        std::clamp((energySum / 5.0f) * 2.2f, 0.0f, 1.0f);
+                    const float speakAlpha = targetSpeaking > callSpeakingLevel_
+                        ? attackAlpha
+                        : decayAlpha;
+                    const float nextSpeaking =
+                        callSpeakingLevel_ + (targetSpeaking - callSpeakingLevel_) * speakAlpha;
+                    const float snappedSpeaking = nextSpeaking < 0.005f ? 0.0f : nextSpeaking;
+                    if (std::abs(snappedSpeaking - callSpeakingLevel_) > 0.004f)
+                    {
+                        anyMoved = true;
+                    }
+                    callSpeakingLevel_ = snappedSpeaking;
+                }
+                else if (isCallSession_ && !callMicMuted_)
+                {
+                    // While focused on Music during a live call, keep the
+                    // satellite Call Bubble's speaking pulse gently reactive.
+                    const media::AudioLevels micRaw = audioLevels_.MicrophoneSnapshot();
+                    float micEnergy = 0.0f;
+                    if (micRaw.valid)
+                    {
+                        for (float v : micRaw.values)
+                        {
+                            micEnergy += v;
+                        }
+                    }
+                    const float targetSpeaking =
+                        std::clamp((micEnergy / 5.0f) * 2.2f, 0.0f, 1.0f);
+                    const float speakAlpha = targetSpeaking > callSpeakingLevel_
+                        ? attackAlpha
+                        : decayAlpha;
+                    callSpeakingLevel_ += (targetSpeaking - callSpeakingLevel_) * speakAlpha;
+                    if (callSpeakingLevel_ < 0.005f)
+                    {
+                        callSpeakingLevel_ = 0.0f;
+                    }
+                }
+
+                if (anyMoved)
+                {
+                    needsRender = true;
+                }
+                else
+                {
+                    // Silent/settled: still advance the pace stamp so we do
+                    // not re-sample on every 8 ms tick while idle in a call.
+                    lastWaveformRenderUs_ = nowUs;
+                }
+            }
+            else if (!microphoneWaveform)
+            {
+                waveformHasLiveSignal_ = false;
+                needsRender = true;
+            }
+            else if (callSpeakingLevel_ > 0.0f)
+            {
+                waveformHasLiveSignal_ = false;
+                callSpeakingLevel_ = 0.0f;
+                smoothedWaveformLevels_.fill(0.0f);
+                needsRender = true;
+            }
+        }
+        else if (!waveformActive && callSpeakingLevel_ > 0.0f)
+        {
+            callSpeakingLevel_ = 0.0f;
+            smoothedWaveformLevels_.fill(0.0f);
+            waveformHasLiveSignal_ = false;
         }
 
         if (IdleAnimationNeeded())
@@ -1614,31 +2159,38 @@ namespace aether::window
 
         if (idleOsdKind_ != core::IdleOsdKind::None)
         {
-            const ULONGLONG sinceChange = now - idleOsdLastChange_;
-            if (sinceChange >= kIdleOsdHoldMs + kIdleOsdFadeOutMs)
+            const uint64_t sinceChange = nowUs > idleOsdLastChangeUs_
+                ? nowUs - idleOsdLastChangeUs_
+                : 0;
+            if (sinceChange >= kIdleOsdHoldUs + kIdleOsdFadeOutUs)
             {
-                // Fully faded out: the clock is back, stop animating.
+                // Fully faded out: the clock (or compact media content) is
+                // back, stop animating.
                 ResetIdleOsd();
                 needsRender = true;
-                lastOsdRender_ = 0;
+                lastOsdRenderUs_ = 0;
             }
             else
             {
                 // Time-based smoothing so the bar glides between discrete
                 // system steps regardless of the tick rate.
-                const float blend = std::min(
-                    1.0f,
-                    static_cast<float>(elapsed) / 70.0f);
+                const float blend = std::min(1.0f, elapsedMs / 70.0f);
                 idleOsdValue_ += (idleOsdTarget_ - idleOsdValue_) * blend;
                 if (std::abs(idleOsdTarget_ - idleOsdValue_) < 0.002f)
                 {
                     idleOsdValue_ = idleOsdTarget_;
                 }
 
-                if (now - lastOsdRender_ >= kIdleOsdFrameMs)
+                // High-resolution 60 fps pacing: the pump ticks every 8 ms,
+                // so rendering every ~16 ms stays even instead of alternating
+                // 16/24 ms frames against GetTickCount64's coarse step. While
+                // this drives compact mode too, the waveform's own schedule is
+                // skipped above so frames are not doubled up.
+                if (lastOsdRenderUs_ == 0 ||
+                    nowUs - lastOsdRenderUs_ >= kIdleOsdFrameUs)
                 {
                     needsRender = true;
-                    lastOsdRender_ = now;
+                    lastOsdRenderUs_ = nowUs;
                 }
             }
         }
@@ -1649,9 +2201,14 @@ namespace aether::window
                 L"Failed to update the island during animation.");
         }
 
-        if (needsRender && WaveformAnimationNeeded())
+        if (needsRender && waveformActive)
         {
-            lastWaveformRender_ = now;
+            lastWaveformRenderUs_ = nowUs;
+        }
+
+        if (modeTransitionFinished)
+        {
+            UpdateBrightnessMonitoring();
         }
 
         UpdateAnimationTimer();
@@ -1660,6 +2217,12 @@ namespace aether::window
 
     void WindowManager::HandleIslandClick(POINT clientPoint)
     {
+        if (::PtInRect(&secondaryBubbleRect_, clientPoint) != FALSE)
+        {
+            SwitchToSecondaryActivity();
+            return;
+        }
+
         if (::PtInRect(&capsuleRect_, clientPoint) == FALSE)
         {
             return;
@@ -1683,8 +2246,20 @@ namespace aether::window
                 return;
             }
 
-            // Clicking panel chrome closes it back to the idle pill.
-            SetMode(core::IslandMode::Idle);
+            if (::PtInRect(&volumeIconRect_, clientPoint) != FALSE ||
+                ::PtInRect(&volumeSliderRect_, clientPoint) != FALSE ||
+                ::PtInRect(&brightnessSliderRect_, clientPoint) != FALSE)
+            {
+                // Mute toggle and slider drags are handled on button-down/up;
+                // releasing on a slider must not collapse the panel.
+                return;
+            }
+
+            // Clicking panel chrome closes it back to Compact if a live call or
+            // music session is active, or Idle otherwise.
+            SetMode((isCallSession_ || hasMusic_)
+                ? core::IslandMode::Compact
+                : core::IslandMode::Idle);
             return;
         }
 
@@ -1694,7 +2269,9 @@ namespace aether::window
             return;
         }
 
-        if (IsPointInProgressTrack(clientPoint))
+        const bool showingCall = ShowingCall();
+
+        if (!showingCall && IsPointInProgressTrack(clientPoint))
         {
             // Seeking is handled by the button-down/up scrub gesture; a plain
             // click release here must not collapse the island.
@@ -1703,7 +2280,7 @@ namespace aether::window
 
         if (::PtInRect(&playPauseButtonRect_, clientPoint) != FALSE)
         {
-            if (syntheticCall_)
+            if (showingCall && syntheticCall_)
             {
                 if (currentVoice_.appDisplayName == L"Discord")
                 {
@@ -1726,7 +2303,7 @@ namespace aether::window
                         L"Deafen is not supported for this detected voice session.");
                 }
             }
-            else if (isCallSession_)
+            else if (showingCall)
             {
                 utils::Logger::Instance().Warning(
                     L"Deafen is not supported for SMTC call sessions.");
@@ -1742,7 +2319,7 @@ namespace aether::window
 
         if (::PtInRect(&previousButtonRect_, clientPoint) != FALSE)
         {
-            if (syntheticCall_)
+            if (showingCall && syntheticCall_)
             {
                 if (currentVoice_.appDisplayName == L"Discord")
                 {
@@ -1765,7 +2342,7 @@ namespace aether::window
                         L"Microphone toggle is not supported for this detected voice session.");
                 }
             }
-            else if (isCallSession_)
+            else if (showingCall)
             {
                 utils::Logger::Instance().Info(
                     L"Microphone control clicked. Requesting toggle from the call session.");
@@ -1788,7 +2365,7 @@ namespace aether::window
 
         if (::PtInRect(&nextButtonRect_, clientPoint) != FALSE)
         {
-            if (syntheticCall_)
+            if (showingCall && syntheticCall_)
             {
                 if (currentVoice_.appDisplayName == L"Discord")
                 {
@@ -1811,7 +2388,7 @@ namespace aether::window
                         L"Ending this detected voice call is not supported.");
                 }
             }
-            else if (isCallSession_)
+            else if (showingCall)
             {
                 utils::Logger::Instance().Info(
                     L"End-call control clicked. Requesting stop from the call session.");
@@ -1904,12 +2481,14 @@ namespace aether::window
                 volume ? volumeSliderRect_ : brightnessSliderRect_) *
             100.0f));
 
+        bool changed = false;
         if (volume)
         {
             if (percent != dragVolumePercent_)
             {
                 const bool firstApply = dragVolumePercent_ == -1;
                 dragVolumePercent_ = percent;
+                changed = true;
                 const bool applied =
                     quickSettings_.SetVolume(static_cast<float>(percent) / 100.0f);
                 if (firstApply)
@@ -1925,6 +2504,7 @@ namespace aether::window
         {
             const bool firstApply = dragBrightnessPercent_ == -1;
             dragBrightnessPercent_ = percent;
+            changed = true;
             const bool applied = quickSettings_.SetBrightness(percent, false);
             if (firstApply)
             {
@@ -1935,7 +2515,7 @@ namespace aether::window
             }
         }
 
-        if (!UpdateIsland())
+        if (changed && !UpdateIsland())
         {
             utils::Logger::Instance().Error(L"Failed to update the idle panel slider.");
         }
@@ -2003,6 +2583,9 @@ namespace aether::window
         }
 
         const system::QuickSettingsState state = quickSettings_.State();
+        const bool osdMode =
+            mode_ == core::IslandMode::Idle ||
+            mode_ == core::IslandMode::Compact;
         bool osdChanged = false;
 
         if (!quickSettingsBaselineReady_)
@@ -2024,14 +2607,17 @@ namespace aether::window
                 ? static_cast<int>(std::lround(state.volume * 100.0f))
                 : -1;
 
-            const bool volumeChanged = state.volumeAvailable &&
+            const bool volumeChanged = lastQuickSettings_.volumeAvailable &&
+                state.volumeAvailable &&
                 volumePercent != beforeVolumePercent;
-            const bool muteChanged = state.volumeAvailable &&
+            const bool muteChanged = lastQuickSettings_.volumeAvailable &&
+                state.volumeAvailable &&
                 state.volumeMuted != lastQuickSettings_.volumeMuted;
-            const bool brightnessChanged = state.brightnessAvailable &&
+            const bool brightnessChanged = lastQuickSettings_.brightnessAvailable &&
+                state.brightnessAvailable &&
                 state.brightness != lastQuickSettings_.brightness;
 
-            if (mode_ == core::IslandMode::Idle && !modeTransitionActive_)
+            if (osdMode && !modeTransitionActive_)
             {
                 if (muteChanged && state.volumeMuted)
                 {
@@ -2062,7 +2648,7 @@ namespace aether::window
             lastQuickSettings_ = state;
         }
 
-        if (mode_ == core::IslandMode::Idle)
+        if (osdMode)
         {
             // This is also where the first full refresh makes brightness
             // availability known, which lets the worker start polling.
@@ -2070,15 +2656,62 @@ namespace aether::window
             if (osdChanged && !UpdateIsland())
             {
                 utils::Logger::Instance().Error(
-                    L"Failed to draw the idle volume/brightness OSD.");
+                    L"Failed to draw the inline volume/brightness OSD.");
             }
             UpdateAnimationTimer();
         }
-        else if (mode_ == core::IslandMode::IdlePanel && !UpdateIsland())
+        else if (mode_ == core::IslandMode::IdlePanel &&
+            !draggingVolume_ &&
+            !draggingBrightness_)
         {
-            utils::Logger::Instance().Error(
-                L"Failed to refresh the idle panel after a quick-settings change.");
+            quickSettings_.SetBrightnessMonitoring(!modeTransitionActive_);
+            if (!UpdateIsland())
+            {
+                utils::Logger::Instance().Error(
+                    L"Failed to refresh the idle panel after a quick-settings change.");
+            }
         }
+    }
+
+    bool WindowManager::RefreshBattery()
+    {
+        const core::BatteryInfo previous = battery_;
+        const bool hadBaseline = batteryBaselineReady_;
+        battery_ = QueryBatteryInfo();
+        batteryBaselineReady_ = true;
+
+        // The first sample only seeds the baseline; desktops without a
+        // battery never show the charger OSD.
+        if (!hadBaseline || !battery_.present || !previous.present)
+        {
+            return false;
+        }
+        if (battery_.pluggedIn == previous.pluggedIn)
+        {
+            return false;
+        }
+        // Only the idle pill and the compact media pill show an OSD; a change
+        // while the expanded/panel view is up is recorded silently.
+        if ((mode_ != core::IslandMode::Idle &&
+                mode_ != core::IslandMode::Compact) ||
+            modeTransitionActive_)
+        {
+            return false;
+        }
+
+        const bool pluggedIn = battery_.pluggedIn;
+        const float level = battery_.percent >= 0
+            ? static_cast<float>(battery_.percent) / 100.0f
+            : (pluggedIn ? 1.0f : 0.0f);
+        ShowIdleOsd(
+            pluggedIn ? core::IdleOsdKind::Charging : core::IdleOsdKind::OnBattery,
+            level,
+            battery_.percent);
+        utils::Logger::Instance().Info(
+            pluggedIn
+                ? L"Charger plugged in; showing the charging OSD."
+                : L"Charger unplugged; showing the on-battery OSD.");
+        return true;
     }
 
     void WindowManager::ShowIdleOsd(
@@ -2086,31 +2719,35 @@ namespace aether::window
         float value,
         int percent)
     {
-        if (mode_ != core::IslandMode::Idle || modeTransitionActive_)
+        if ((mode_ != core::IslandMode::Idle &&
+                mode_ != core::IslandMode::Compact) ||
+            modeTransitionActive_)
         {
             return;
         }
 
-        const ULONGLONG now = ::GetTickCount64();
+        const uint64_t nowUs = NowMicros();
         const bool wasVisible = idleOsdKind_ != core::IdleOsdKind::None;
         const bool kindChanged = idleOsdKind_ != kind;
         idleOsdKind_ = kind;
         idleOsdTarget_ = std::clamp(value, 0.0f, 1.0f);
-        idleOsdPercent_ = std::clamp(percent, 0, 100);
+        idleOsdPercent_ = std::clamp(percent, -1, 100);
         if (!wasVisible || kindChanged)
         {
             // First appearance (or a different metric) starts at the true
             // value; only repeated changes of the same metric animate.
             idleOsdValue_ = idleOsdTarget_;
-            idleOsdShownAt_ = now;
-            lastOsdRender_ = 0;
+            idleOsdShownAtUs_ = nowUs;
+            lastOsdRenderUs_ = 0;
         }
         else
         {
             // If the OSD was fading out, bring it fully back instantly.
-            idleOsdShownAt_ = now - kIdleOsdFadeInMs;
+            idleOsdShownAtUs_ = nowUs >= kIdleOsdFadeInUs
+                ? nowUs - kIdleOsdFadeInUs
+                : 0;
         }
-        idleOsdLastChange_ = now;
+        idleOsdLastChangeUs_ = nowUs;
     }
 
     void WindowManager::ResetIdleOsd()
@@ -2119,13 +2756,14 @@ namespace aether::window
         idleOsdValue_ = 0.0f;
         idleOsdTarget_ = 0.0f;
         idleOsdPercent_ = 0;
-        idleOsdShownAt_ = 0;
-        idleOsdLastChange_ = 0;
+        idleOsdShownAtUs_ = 0;
+        idleOsdLastChangeUs_ = 0;
+        lastOsdRenderUs_ = 0;
     }
 
     bool WindowManager::ApplyMediaSnapshot()
     {
-        const ULONGLONG now = ::GetTickCount64();
+        const uint64_t nowUs = NowMicros();
         const media::MediaSnapshot snapshot = mediaService_.Snapshot();
         const media::VoiceCallInfo detectedVoice = voiceService_.Snapshot();
         if (detectedVoice.active)
@@ -2143,7 +2781,17 @@ namespace aether::window
                 currentVoice_.active = true;
                 currentVoice_.appDisplayName = L"Discord";
                 currentVoice_.title.clear();
+                currentVoice_.subtitle.clear();
+                media::ReadDiscordContext(
+                    currentVoice_.title,
+                    currentVoice_.subtitle);
                 currentVoice_.sinceTick = uiaDiscordCallSinceTick_;
+            }
+            else if (currentVoice_.title.empty())
+            {
+                media::ReadDiscordContext(
+                    currentVoice_.title,
+                    currentVoice_.subtitle);
             }
         }
         else
@@ -2166,15 +2814,53 @@ namespace aether::window
         const bool playingChanged = hasMediaSession_ && snapshot.hasSession &&
             media_.isPlaying != snapshot.state.isPlaying;
 
-        const bool mediaActive = snapshot.mediaActive || syntheticCall_;
+        const bool wasCallSession = isCallSession_;
+        const bool wasHasMusic = hasMusic_;
+        const core::IslandActivity previousPrimary = primaryActivity_;
+        const core::SecondaryBubbleKind previousBubble = ActiveSecondaryBubbleKind();
+
+        const bool nextHasCall =
+            (snapshot.hasSession && snapshot.isCall && snapshot.mediaActive) ||
+            syntheticCall_;
+        const bool nextHasMusic =
+            snapshot.hasSession && !snapshot.isCall && snapshot.mediaActive;
+        const bool anyActivity = nextHasCall || nextHasMusic;
 
         media_ = snapshot.state;
         artwork_ = snapshot.artwork;
         sourceAppId_ = snapshot.sourceAppId;
         hasMediaSession_ = snapshot.hasSession;
-        const bool wasCallSession = isCallSession_;
-        isCallSession_ = (snapshot.hasSession && snapshot.isCall) || syntheticCall_;
+        isCallSession_ = nextHasCall;
+        hasMusic_ = nextHasMusic;
+
         const bool callSessionChanged = wasCallSession != isCallSession_;
+        const bool musicActiveChanged = wasHasMusic != hasMusic_;
+
+        if (!isCallSession_ && !hasMusic_)
+        {
+            primaryActivity_ = core::IslandActivity::None;
+        }
+        else if (isCallSession_ && !hasMusic_)
+        {
+            primaryActivity_ = core::IslandActivity::Call;
+        }
+        else if (!isCallSession_ && hasMusic_)
+        {
+            primaryActivity_ = core::IslandActivity::Music;
+        }
+        else
+        {
+            // Both Call and Music are active simultaneously (Split Island).
+            // A newly joined call takes focus while Music glides into the
+            // satellite bubble; otherwise preserve the user's current choice.
+            if (!wasCallSession || primaryActivity_ == core::IslandActivity::None)
+            {
+                primaryActivity_ = core::IslandActivity::Call;
+            }
+        }
+
+        const bool primaryChanged = primaryActivity_ != previousPrimary;
+
         if (callSessionChanged)
         {
             // Capture the microphone only while a call is live: it feeds
@@ -2219,49 +2905,59 @@ namespace aether::window
         {
             callMicMuted_ = false;
             callDeafened_ = false;
+            callSpeakingLevel_ = 0.0f;
+            if (!hasMusic_)
+            {
+                smoothedWaveformLevels_.fill(0.0f);
+                waveformHasLiveSignal_ = false;
+            }
         }
 
         core::IslandMode nextMode = mode_;
-        if (!mediaActive)
+        if (!anyActivity)
         {
-            // Nothing is actively playing (no session, paused, or stopped):
-            // the island returns to the idle clock. An open idle panel is
-            // the exception — it stays until the user closes it or media
-            // starts playing.
+            // Nothing is actively running: return to the idle clock. An open
+            // Control Center (IdlePanel) stays open until the user closes it.
             nextMode = mode_ == core::IslandMode::IdlePanel
                 ? core::IslandMode::IdlePanel
                 : core::IslandMode::Idle;
         }
-        else if (mode_ == core::IslandMode::Idle ||
-            mode_ == core::IslandMode::IdlePanel)
+        else if (mode_ == core::IslandMode::Idle)
         {
             nextMode = core::IslandMode::Compact;
         }
+        // If IdlePanel is open when an activity starts/stops, keep IdlePanel
+        // open without kicking the user out; the satellite bubble beside it
+        // smoothly updates instead!
 
         const bool modeChanged = nextMode != mode_;
-        if (modeChanged)
+        const core::SecondaryBubbleKind nextBubble = ActiveSecondaryBubbleKind();
+        const bool bubbleChanged = nextBubble != previousBubble;
+
+        if (modeChanged || primaryChanged || bubbleChanged)
         {
             BeginModeTransition(nextMode);
         }
         else
         {
-            if (trackChanged && mode_ != core::IslandMode::IdlePanel)
+            if (trackChanged && ShowingMusic())
             {
                 trackTransitionActive_ = true;
-                trackTransitionStart_ = now;
+                trackTransitionStartUs_ = nowUs;
                 UpdateAnimationTimer();
             }
 
-            if (playingChanged && mode_ != core::IslandMode::IdlePanel)
+            if (playingChanged && ShowingMusic())
             {
                 iconTransitionActive_ = true;
-                iconTransitionStart_ = now;
+                iconTransitionStartUs_ = nowUs;
                 UpdateAnimationTimer();
             }
         }
 
         return mediaChanged || sessionChanged || modeChanged || artworkChanged ||
-            trackChanged || playingChanged || callSessionChanged;
+            trackChanged || playingChanged || callSessionChanged ||
+            musicActiveChanged || primaryChanged || bubbleChanged;
     }
 
     void WindowManager::UpdateProgressTimer()
@@ -2271,9 +2967,14 @@ namespace aether::window
             return;
         }
 
+        // Tick at 1 Hz in Expanded Music (timeline) AND while a call is
+        // visible in Compact/Expanded (live duration timer).
         const bool needed =
-            ((hasMediaSession_ && media_.isPlaying) || syntheticCall_) &&
-            mode_ == core::IslandMode::Expanded;
+            (ShowingMusic() && hasMediaSession_ && media_.isPlaying &&
+                mode_ == core::IslandMode::Expanded) ||
+            (ShowingCall() &&
+                (mode_ == core::IslandMode::Compact ||
+                    mode_ == core::IslandMode::Expanded));
 
         if (needed == progressTimerActive_)
         {
@@ -2526,6 +3227,11 @@ namespace aether::window
             MF_STRING | static_cast<UINT>(mode_ == core::IslandMode::Expanded ? MF_CHECKED : 0U),
             kPreviewExpandedCommand,
             L"Preview: Expanded");
+        ::AppendMenuW(
+            menu,
+            MF_STRING | static_cast<UINT>(mode_ == core::IslandMode::IdlePanel ? MF_CHECKED : 0U),
+            kPreviewControlCenterCommand,
+            L"Control Center");
         ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         ::AppendMenuW(
             menu,
@@ -2580,6 +3286,10 @@ namespace aether::window
 
         case kPreviewExpandedCommand:
             SetMode(core::IslandMode::Expanded);
+            break;
+
+        case kPreviewControlCenterCommand:
+            SetMode(core::IslandMode::IdlePanel);
             break;
 
         case kAutostartCommand:
